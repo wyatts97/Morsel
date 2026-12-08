@@ -41,34 +41,65 @@ Things you can say:
 
 ---
 
-## 1. Set up the server (Windows)
+## 1. Set up the server (Docker Compose, recommended)
 
-1. Install **Python 3.11+** and **[Ollama](https://ollama.com)**, then download a model:
-   ```powershell
-   ollama pull qwen2.5:7b
-   ```
-   Any model that's good at following instructions and writing JSON works. Smaller and faster: `qwen2.5:3b`.
-   Without a GPU, a 3B model is the practical choice.
+This runs Morsel and Ollama together, restarts them after a reboot, and downloads the AI model for you.
+On a Linux home server with Docker:
 
-2. In this folder:
-   ```powershell
-   python -m venv .venv
-   .venv\Scripts\pip install -r requirements.txt
-   copy .env.example .env
-   ```
+```bash
+git clone <your repo URL> morsel && cd morsel
+cp .env.example .env
+nano .env
+```
 
-3. Edit `.env`:
-   - `APP_TOKEN`: a long random string. Generate one with
-     `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Minimum 20 characters.
-   - `USDA_API_KEY`: get a free key at <https://fdc.nal.usda.gov/api-key-signup>. The default `DEMO_KEY`
-     allows only a few dozen lookups an hour. Lookups are cached for 30 days.
-   - `TIMEZONE`: e.g. `America/New_York`, so "today" ends at your midnight.
+In `.env`, set at least:
+- `APP_TOKEN`: a long random string, minimum 20 characters. Generate one with `openssl rand -base64 32`.
+- `USDA_API_KEY`: get a free key at <https://fdc.nal.usda.gov/api-key-signup>. The default `DEMO_KEY` allows
+  only a few dozen lookups an hour. Lookups are cached for 30 days.
+- `TIMEZONE`: e.g. `America/New_York`, so "today" ends at your midnight.
+- `LLM_MODEL`: `qwen2.5:3b` suits a CPU-only mini PC. With a GPU, `qwen2.5:7b` is more accurate.
 
-4. Run it:
-   ```powershell
-   .venv\Scripts\python -m server
-   ```
-   Open <http://localhost:8787>. To try the app without a model, set `LLM_BASE_URL=mock` in `.env`.
+Then start it:
+
+```bash
+docker compose up -d --build
+```
+
+The first start downloads the AI model (~2 GB) and the speech model (~150 MB), so give it a few minutes.
+Watch progress with `docker compose logs -f`. When it's ready, `curl http://localhost:8787/api/ping` returns
+`{"ok":true}`.
+
+Useful commands:
+
+| Command | What it does |
+|---|---|
+| `docker compose logs -f morsel` | Follow Morsel's log |
+| `git pull && docker compose up -d --build` | Update to a newer version |
+| `docker compose restart morsel` | Restart after editing `.env` |
+| `docker compose down` | Stop everything (your data is kept) |
+
+**Your data** lives in the Docker volume `morsel_morsel-data`. Back it up with:
+
+```bash
+docker run --rm -v morsel_morsel-data:/data -v "$PWD":/backup alpine tar czf /backup/morsel-backup.tgz -C /data .
+```
+
+If you already started Ollama on its own with `docker run --name ollama ...`, remove that container with
+`docker rm -f ollama` so you don't run two copies. Compose reuses its `ollama` volume, so the model isn't
+downloaded again.
+
+### Without Docker
+
+You need Python 3.11+ and [Ollama](https://ollama.com) (`ollama pull qwen2.5:3b`). Then, in this folder:
+
+| | Linux | Windows (PowerShell) |
+|---|---|---|
+| Create the environment | `python3 -m venv .venv` | `python -m venv .venv` |
+| Install | `.venv/bin/pip install -r requirements.txt` | `.venv\Scripts\pip install -r requirements.txt` |
+| Configure | `cp .env.example .env`, then edit it | `copy .env.example .env`, then edit it |
+| Run | `.venv/bin/python -m server` | `.venv\Scripts\python -m server` |
+
+Open <http://localhost:8787>. To try the app without a model, set `LLM_BASE_URL=mock` in `.env`.
 
 ## 2. Reach it from your phone (Cloudflare Tunnel)
 
@@ -94,8 +125,12 @@ cloudflared tunnel route dns <your-tunnel-name> morsel.yourdomain.com
 **If your tunnel is managed in the Cloudflare dashboard** (Zero Trust → Networks → Tunnels), add a
 **Public Hostname**: `morsel.yourdomain.com` → Service `HTTP`, URL `localhost:8787`.
 
-Leave `HOST=127.0.0.1` in `.env`. cloudflared connects locally, so nothing else on your network can reach the
-port. Use `https://morsel.yourdomain.com` everywhere below.
+Morsel only listens on `127.0.0.1:8787` (the compose file publishes it that way), so cloudflared on the same
+machine can reach it but nothing else on your network can. Use `https://morsel.yourdomain.com` everywhere below.
+
+If cloudflared itself runs in a Docker container, `localhost` inside it is the container, not the server. Attach
+it to Morsel's network (`docker network connect morsel_default <cloudflared-container>`) and use
+`http://morsel:8787` as the service URL instead.
 
 **Security.** The hostname is on the public internet, so everything depends on `APP_TOKEN`. The server
 refuses to start unless the token is at least 20 characters. Use a generated one and don't reuse it elsewhere.
@@ -111,9 +146,6 @@ refuses to start unless the token is at least 20 characters. Use a generated one
   that token.
 - Caching is already handled: the server marks API responses `no-store` and app files `no-cache`, so the edge
   never serves you stale data or an old version of the app.
-
-To start the server automatically when Windows boots, create a Task Scheduler task that runs
-`.venv\Scripts\python.exe -m server` in this folder at log on.
 
 ## 3. Install the app on your iPhone
 

@@ -1,0 +1,61 @@
+# Morsel + Ollama on one machine.  Setup: copy .env.example to .env, set APP_TOKEN, then
+#   docker compose up -d --build
+# The first start downloads the AI model (~2 GB) and the speech model (~150 MB).
+
+services:
+  morsel:
+    build: .
+    image: morsel:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Fixed for the container; everything else comes from .env.
+      HOST: 0.0.0.0
+      PORT: "8787"
+      DB_PATH: /app/data/morsel.db
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:3b}
+      # Points at the bundled Ollama. To use another AI server, set LLM_BASE_URL_DOCKER in .env.
+      LLM_BASE_URL: ${LLM_BASE_URL_DOCKER:-http://ollama:11434/v1}
+    ports:
+      # Only this machine can reach it; cloudflared on the host connects to localhost:8787.
+      - "127.0.0.1:${MORSEL_PORT:-8787}:8787"
+    volumes:
+      - morsel-data:/app/data      # your food log (SQLite)
+      - morsel-cache:/app/cache    # Whisper speech model
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1"      # keep the model in memory so replies stay fast
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    # No published port: only Morsel talks to it, over the compose network.
+
+  # One-off job: downloads the model named by LLM_MODEL in .env, then exits.
+  # If you're offline it warns instead of failing, so Morsel still starts.
+  ollama-pull:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      MODEL: ${LLM_MODEL:-qwen2.5:3b}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$MODEL\" || echo \"WARNING: couldn't pull $$MODEL\""]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  morsel-data:
+  morsel-cache:
+  ollama:
+    name: ollama   # reuses the volume from a standalone `docker run ... -v ollama:` if you made one

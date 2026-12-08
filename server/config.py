@@ -31,7 +31,7 @@ DB_PATH = Path(os.getenv("DB_PATH", str(ROOT / "data" / "morsel.db")))
 # Any OpenAI-compatible chat endpoint: Ollama, LM Studio, llama.cpp, vLLM, or a cloud API.
 # Set LLM_BASE_URL=mock to run without a model (simple rule-based parser, for trying the app).
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:7b")
+LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:3b")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "90"))
 # Extra JSON merged into every chat request, e.g. {"think": false} or provider-specific options.
