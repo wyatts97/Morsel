@@ -1,0 +1,236 @@
+// Morsel home-screen widget for Scriptable (https://scriptable.app).
+// Paste this into a new Scriptable script, fill in the three settings below, then add a
+// Scriptable widget to your home screen (small, medium, or lock screen) and pick this script.
+
+const SERVER = "https://morsel.yourdomain.com"; // your Morsel address, no trailing slash
+const TOKEN = "paste-your-APP_TOKEN-here";
+const TAP = "log"; // "log" = run the "Log Food" Siri shortcut when tapped, "open" = open the Morsel web app
+const SHORTCUT_NAME = "Log Food";
+// Only if Cloudflare Access protects the hostname: your service token's headers.
+const EXTRA_HEADERS = {
+  // "CF-Access-Client-Id": "xxxx.access",
+  // "CF-Access-Client-Secret": "xxxx",
+};
+
+// ---------------------------------------------------------------------------
+
+const COLORS = {
+  bg: new Color("#0e110f"),
+  track: new Color("#262c27"),
+  text: Color.white(),
+  dim: new Color("#8d978f"),
+  accent: new Color("#b6f36a"),
+  over: new Color("#ff8a65"),
+  protein: new Color("#74c3ff"),
+  carbs: new Color("#ffd166"),
+  fat: new Color("#ff9bb8"),
+};
+const CACHE_FILE = "morsel-widget-cache.json";
+const family = config.widgetFamily || "medium";
+const lockScreen = family.startsWith("accessory");
+
+async function loadSummary() {
+  const fm = FileManager.local();
+  const cachePath = fm.joinPath(fm.documentsDirectory(), CACHE_FILE);
+  try {
+    const req = new Request(SERVER + "/api/summary");
+    req.headers = { ...EXTRA_HEADERS, Authorization: "Bearer " + TOKEN };
+    req.timeoutInterval = 15;
+    const data = await req.loadJSON();
+    if (req.response.statusCode !== 200) throw new Error(data.detail || "HTTP " + req.response.statusCode);
+    fm.writeString(cachePath, JSON.stringify(data));
+    return { data, stale: false };
+  } catch (e) {
+    // Offline or server asleep: show the last good data, dimmed.
+    if (fm.fileExists(cachePath)) return { data: JSON.parse(fm.readString(cachePath)), stale: true, error: e };
+    throw e;
+  }
+}
+
+function ringImage(pct, size, lineWidth, color, label, sublabel, mono) {
+  const dc = new DrawContext();
+  dc.size = new Size(size, size);
+  dc.opaque = false;
+  dc.respectScreenScale = true;
+  const c = size / 2;
+  const r = (size - lineWidth) / 2;
+
+  dc.setLineWidth(lineWidth);
+  dc.setStrokeColor(mono ? new Color("#ffffff", 0.25) : COLORS.track);
+  dc.strokeEllipse(new Rect(lineWidth / 2, lineWidth / 2, size - lineWidth, size - lineWidth));
+
+  const p = Math.max(0, Math.min(1, pct));
+  if (p > 0) {
+    const steps = Math.max(2, Math.round(180 * p));
+    const pts = [];
+    for (let i = 0; i <= steps; i++) {
+      const a = -Math.PI / 2 + 2 * Math.PI * p * (i / steps);
+      pts.push(new Point(c + r * Math.cos(a), c + r * Math.sin(a)));
+    }
+    const path = new Path();
+    path.addLines(pts);
+    dc.addPath(path);
+    dc.setStrokeColor(mono ? Color.white() : color);
+    dc.strokePath();
+  }
+
+  dc.setTextAlignedCenter();
+  dc.setTextColor(mono ? Color.white() : COLORS.text);
+  const big = size * 0.22;
+  dc.setFont(Font.boldRoundedSystemFont(big));
+  dc.drawTextInRect(label, new Rect(0, c - big * 0.78, size, big * 1.3));
+  if (sublabel) {
+    const small = size * 0.1;
+    dc.setFont(Font.mediumSystemFont(small));
+    dc.setTextColor(mono ? new Color("#ffffff", 0.7) : COLORS.dim);
+    dc.drawTextInRect(sublabel, new Rect(0, c + big * 0.45, size, small * 1.4));
+  }
+  return dc.getImage();
+}
+
+function barImage(pct, width, height, color) {
+  const dc = new DrawContext();
+  dc.size = new Size(width, height);
+  dc.opaque = false;
+  dc.respectScreenScale = true;
+  const track = new Path();
+  track.addRoundedRect(new Rect(0, 0, width, height), height / 2, height / 2);
+  dc.addPath(track);
+  dc.setFillColor(COLORS.track);
+  dc.fillPath();
+  const w = Math.max(height, width * Math.max(0, Math.min(1, pct)));
+  if (pct > 0) {
+    const fill = new Path();
+    fill.addRoundedRect(new Rect(0, 0, w, height), height / 2, height / 2);
+    dc.addPath(fill);
+    dc.setFillColor(color);
+    dc.fillPath();
+  }
+  return dc.getImage();
+}
+
+const fmt = (n) => Math.round(n).toLocaleString();
+
+function macroRow(stack, label, m, color) {
+  const row = stack.addStack();
+  row.layoutHorizontally();
+  const l = row.addText(label);
+  l.font = Font.mediumSystemFont(11);
+  l.textColor = COLORS.dim;
+  row.addSpacer();
+  const v = row.addText(`${fmt(m.eaten)}/${fmt(m.goal)}g`);
+  v.font = Font.mediumMonospacedSystemFont(11);
+  v.textColor = COLORS.text;
+  stack.addSpacer(3);
+  const img = stack.addImage(barImage(m.eaten / (m.goal || 1), 150, 6, color));
+  img.imageSize = new Size(150, 6);
+}
+
+function weightLine(w) {
+  if (!w || w.latest == null) return null;
+  let s = `${w.latest} ${w.unit}`;
+  if (w.change_7d != null && Math.abs(w.change_7d) >= 0.1) s += `  ${w.change_7d > 0 ? "▲" : "▼"}${Math.abs(w.change_7d).toFixed(1)}`;
+  return s;
+}
+
+function build(data, stale) {
+  const k = data.kcal;
+  const over = k.left < 0;
+  const pct = k.eaten / (k.goal || 1);
+  const label = fmt(Math.abs(k.left));
+  const sub = over ? "over" : "left";
+  const w = new ListWidget();
+
+  if (family === "accessoryCircular") {
+    w.addAccessoryWidgetBackground = true;
+    const img = w.addImage(ringImage(pct, 60, 6, COLORS.accent, label, sub, true));
+    img.centerAlignImage();
+    return w;
+  }
+  if (family === "accessoryRectangular") {
+    const t1 = w.addText(`${label} kcal ${sub}`);
+    t1.font = Font.boldSystemFont(15);
+    const t2 = w.addText(`P ${fmt(data.protein.eaten)}  C ${fmt(data.carbs.eaten)}  F ${fmt(data.fat.eaten)}`);
+    t2.font = Font.mediumSystemFont(12);
+    const wl = weightLine(data.weight);
+    if (wl) { const t3 = w.addText(wl); t3.font = Font.systemFont(12); t3.textOpacity = 0.8; }
+    return w;
+  }
+
+  w.backgroundColor = COLORS.bg;
+  const color = over ? COLORS.over : COLORS.accent;
+
+  if (family === "small") {
+    w.setPadding(12, 12, 12, 12);
+    const img = w.addImage(ringImage(pct, 110, 11, color, label, `kcal ${sub}`));
+    img.centerAlignImage();
+    w.addSpacer(6);
+    const p = w.addText(`${fmt(data.protein.eaten)} / ${fmt(data.protein.goal)}g protein`);
+    p.font = Font.mediumSystemFont(11);
+    p.textColor = COLORS.protein;
+    p.centerAlignText();
+  } else {
+    w.setPadding(14, 16, 14, 16);
+    const row = w.addStack();
+    row.layoutHorizontally();
+    row.centerAlignContent();
+    const img = row.addImage(ringImage(pct, 120, 12, color, label, `kcal ${sub}`));
+    img.imageSize = new Size(120, 120);
+    row.addSpacer(16);
+    const right = row.addStack();
+    right.layoutVertically();
+    macroRow(right, "Protein", data.protein, COLORS.protein);
+    right.addSpacer(7);
+    macroRow(right, "Carbs", data.carbs, COLORS.carbs);
+    right.addSpacer(7);
+    macroRow(right, "Fat", data.fat, COLORS.fat);
+    const wl = weightLine(data.weight);
+    if (wl) {
+      right.addSpacer(9);
+      const t = right.addText("⚖︎ " + wl);
+      t.font = Font.mediumSystemFont(12);
+      t.textColor = COLORS.text;
+    }
+  }
+
+  if (stale) {
+    w.addSpacer(2);
+    const s = w.addText("offline · last synced data");
+    s.font = Font.systemFont(9);
+    s.textColor = COLORS.dim;
+    s.centerAlignText();
+  }
+  return w;
+}
+
+function errorWidget(message) {
+  const w = new ListWidget();
+  w.backgroundColor = COLORS.bg;
+  const t = w.addText("Morsel");
+  t.font = Font.boldSystemFont(14);
+  t.textColor = COLORS.accent;
+  const m = w.addText(message);
+  m.font = Font.systemFont(11);
+  m.textColor = COLORS.dim;
+  return w;
+}
+
+let widget;
+try {
+  const { data, stale } = await loadSummary();
+  widget = build(data, stale);
+} catch (e) {
+  widget = errorWidget(String(e.message || e));
+}
+
+widget.url = TAP === "log"
+  ? "shortcuts://run-shortcut?name=" + encodeURIComponent(SHORTCUT_NAME)
+  : SERVER;
+widget.refreshAfterDate = new Date(Date.now() + 15 * 60 * 1000);
+
+if (config.runsInWidget) {
+  Script.setWidget(widget);
+} else {
+  await widget.presentMedium();
+}
+Script.complete();
