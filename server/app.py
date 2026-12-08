@@ -4,17 +4,16 @@ import hashlib
 import json
 import logging
 import mimetypes
-import secrets
 import time
 from datetime import date, timedelta
 from typing import Awaitable, Callable, Literal, Optional
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, foods, llm, timeutil, voice
+from . import auth, config, db, foods, llm, timeutil, voice
 
 # Windows' registry sometimes maps .js to text/plain, which browsers refuse to run as a module/service worker.
 mimetypes.add_type("text/javascript", ".js")
@@ -29,25 +28,26 @@ Meal = Literal["breakfast", "lunch", "dinner", "snack"]
 
 MIN_TOKEN_LEN = 20
 
-# Behind a Cloudflare Tunnel the server is on the public internet, so a strong token is required.
-if len(config.APP_TOKEN) < MIN_TOKEN_LEN and not config.ALLOW_INSECURE:
+# APP_TOKEN is optional now (accounts protect the app), but if it's set it opens the first admin account,
+# so it has to be strong. Behind a Cloudflare Tunnel the server is on the public internet.
+if config.APP_TOKEN and len(config.APP_TOKEN) < MIN_TOKEN_LEN and not config.ALLOW_INSECURE:
     raise SystemExit(
-        f"APP_TOKEN must be at least {MIN_TOKEN_LEN} characters. Generate one with:\n"
+        f"APP_TOKEN must be at least {MIN_TOKEN_LEN} characters, or left empty. Generate one with:\n"
         '  python -c "import secrets; print(secrets.token_urlsafe(32))"\n'
         "(For local testing only, ALLOW_INSECURE=1 skips this check.)"
     )
-if not config.APP_TOKEN:
-    log.warning("APP_TOKEN is not set: the API is open to anyone who can reach this server.")
 
 app = FastAPI(title="Morsel", docs_url="/api/docs", openapi_url="/api/openapi.json")
 db.init()
+db.prune_sessions()
+auth.setup_code()  # logs the setup code if no account exists yet
 voice.preload()
 
 
 @app.on_event("startup")
 async def warm_up_ai():
     # Loads the AI model and caches its instructions now, rather than on your first message.
-    asyncio.get_running_loop().create_task(llm.warm_up(db.get_settings()["weight_unit"]))
+    asyncio.get_running_loop().create_task(llm.warm_up(db.DEFAULT_SETTINGS["weight_unit"]))
 
 
 @app.middleware("http")
@@ -63,14 +63,9 @@ async def cache_headers(request, call_next):
     return response
 
 
-def auth(authorization: Optional[str] = Header(None), x_token: Optional[str] = Header(None)) -> None:
-    if not config.APP_TOKEN:
-        return
-    supplied = x_token
-    if authorization and authorization.lower().startswith("bearer "):
-        supplied = authorization[7:].strip()
-    if not supplied or not secrets.compare_digest(supplied, config.APP_TOKEN):
-        raise HTTPException(401, "Missing or wrong token")
+User = dict  # the signed-in account: {"id", "username", "is_admin", ...}
+CurrentUser = Depends(auth.current_user)
+AdminUser = Depends(auth.admin_user)
 
 
 # ---------- models ----------
@@ -155,24 +150,24 @@ def goals(s: dict) -> dict:
     return {"kcal": s["kcal_goal"], "protein": s["protein_goal"], "carbs": s["carbs_goal"], "fat": s["fat_goal"]}
 
 
-def water_payload(day: str, s: dict) -> dict:
-    entries = db.water_for(day)
+def water_payload(uid: int, day: str, s: dict) -> dict:
+    entries = db.water_for(uid, day)
     return {"total_ml": round(sum(w["ml"] for w in entries), 1), "goal_ml": s["water_goal"], "unit": s["water_unit"],
             "entries": entries}
 
 
-def water_line(day: str, s: dict) -> str:
+def water_line(uid: int, day: str, s: dict) -> str:
     """' 48 of 64 oz today.' after logging water."""
-    total, unit = db.water_total(day), s["water_unit"]
+    total, unit = db.water_total(uid, day), s["water_unit"]
     when = "today" if day == timeutil.today().isoformat() else "that day"
     done = " Goal reached!" if total >= s["water_goal"] else ""
     return f" {db.water_amount(total, unit).split()[0]} of {db.water_amount(s['water_goal'], unit)} {when}.{done}"
 
 
-def day_payload(day: str) -> dict:
-    s = db.get_settings()
-    entries = db.entries_for(day)
-    kg = db.weight_on(day)
+def day_payload(uid: int, day: str) -> dict:
+    s = db.get_settings(uid)
+    entries = db.entries_for(uid, day)
+    kg = db.weight_on(uid, day)
     return {
         "date": day,
         "today": timeutil.today().isoformat(),
@@ -181,16 +176,16 @@ def day_payload(day: str) -> dict:
         "goals": goals(s),
         "weight": db.from_kg(kg, s["weight_unit"]) if kg else None,
         "weight_unit": s["weight_unit"],
-        "activity": db.activity_on(day),
-        "water": water_payload(day, s),
+        "activity": db.activity_on(uid, day),
+        "water": water_payload(uid, day, s),
     }
 
 
-def left_today_line(day: str) -> str:
+def left_today_line(uid: int, day: str) -> str:
     if day != timeutil.today().isoformat():
         return ""
-    s = db.get_settings()
-    t = db.sum_nutrients(db.entries_for(day))
+    s = db.get_settings(uid)
+    t = db.sum_nutrients(db.entries_for(uid, day))
     left = s["kcal_goal"] - t["kcal"]
     return f" {left:,.0f} kcal left today." if left >= 0 else f" {-left:,.0f} kcal over today."
 
@@ -208,12 +203,12 @@ def describe_logged(meal: str, entries: list[dict]) -> str:
     return f"Logged {meal}: {names} ({kcal:,.0f} kcal, {protein:,.0f} g protein)."
 
 
-def question_context(today: str) -> dict:
-    s = db.get_settings()
+def question_context(uid: int, today: str) -> dict:
+    s = db.get_settings(uid)
     unit = s["weight_unit"]
     start = (date.fromisoformat(today) - timedelta(days=13)).isoformat()
-    entries = db.entries_for(today)
-    series = db.weights((date.fromisoformat(today) - timedelta(days=60)).isoformat())
+    entries = db.entries_for(uid, today)
+    series = db.weights(uid, (date.fromisoformat(today) - timedelta(days=60)).isoformat())
     change = db.weight_change(series)
     return {
         "date": today,
@@ -223,16 +218,16 @@ def question_context(today: str) -> dict:
             "foods": [{"meal": e["meal"], "name": e["name"], "kcal": e["nutrients"]["kcal"],
                        "protein": e["nutrients"]["protein"]} for e in entries],
         },
-        "last_14_days": db.daily_totals(start, today),
+        "last_14_days": db.daily_totals(uid, start, today),
         "weight_unit": unit,
         "weight_goal": s["weight_goal"],
         "recent_weights": [{"day": w["day"], "weight": db.from_kg(w["kg"], unit)} for w in series[-20:]],
         "weight_change_7d": db.from_kg(change, unit) if change is not None else None,
-        "activity_today": db.activity_on(today),
+        "activity_today": db.activity_on(uid, today),
         "water_unit": s["water_unit"],
-        "water_today_ml": db.water_total(today),
+        "water_today_ml": db.water_total(uid, today),
         "water_goal_ml": s["water_goal"],
-        "water_last_14_days_ml": db.daily_water(start, today),
+        "water_last_14_days_ml": db.daily_water(uid, start, today),
     }
 
 
@@ -250,11 +245,11 @@ def default_meal_for(day: str) -> str:
     return timeutil.default_meal(now) if day == now.date().isoformat() else "snack"
 
 
-async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
+async def handle_message(uid: int, body: MessageIn, emit: Emit = _no_progress) -> dict:
     """Understand one message and act on it. `emit` reports progress to the app as it goes."""
     now = timeutil.now()
-    s = db.get_settings()
-    recent = db.get_entries(body.recent_ids) if body.recent_ids else db.last_batch()
+    s = db.get_settings(uid)
+    recent = db.get_entries(uid, body.recent_ids) if body.recent_ids else db.last_batch(uid)
 
     await emit("reading")
     started = time.perf_counter()
@@ -271,8 +266,8 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
 
     if p["intent"] == "log_weight":
         w = p["weight"]
-        db.set_weight(day, db.to_kg(w["value"], w["unit"]))
-        series = db.weights()
+        db.set_weight(uid, day, db.to_kg(w["value"], w["unit"]))
+        series = db.weights(uid)
         change = db.weight_change(series)
         unit = s["weight_unit"]
         trend = ""
@@ -283,9 +278,9 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
 
     if p.get("water_ml"):
         # Water is logged straight away, even next to food that still waits on a confirm card.
-        w = db.add_water(day, p["water_ml"])
-        result["water"] = {**w, "total_ml": db.water_total(day), "goal_ml": s["water_goal"], "unit": s["water_unit"]}
-        water_reply = f"Logged {db.water_amount(w['ml'], s['water_unit'])} of water." + water_line(day, s)
+        w = db.add_water(uid, day, p["water_ml"])
+        result["water"] = {**w, "total_ml": db.water_total(uid, day), "goal_ml": s["water_goal"], "unit": s["water_unit"]}
+        water_reply = f"Logged {db.water_amount(w['ml'], s['water_unit'])} of water." + water_line(uid, day, s)
         if p["intent"] == "log_water":
             return {**result, "reply": water_reply}
         result["water_reply"] = water_reply
@@ -293,11 +288,11 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
     if p["intent"] == "log_food":
         await emit("lookup", foods=[i["name"] for i in p["items"]])
         started = time.perf_counter()
-        items = await foods.resolve_items(p["items"])
+        items = await foods.resolve_items(uid, p["items"])
         log.info("Looked up %d food(s) in %.1f s", len(items), time.perf_counter() - started)
         if body.commit:
-            logged = db.add_entries(day, meal, items)
-            reply = describe_logged(meal, logged) + left_today_line(day)
+            logged = db.add_entries(uid, day, meal, items)
+            reply = describe_logged(meal, logged) + left_today_line(uid, day)
             if result.get("water_reply"):
                 reply += " " + result.pop("water_reply")
             return {**result, "logged": logged, "reply": reply}
@@ -313,7 +308,7 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
                 day = base_day.isoformat()
                 result["day"] = day
         src_day = (base_day + timedelta(days=rp["from_day_offset"])).isoformat()
-        src = db.entries_for(src_day, rp["meal"])
+        src = db.entries_for(uid, src_day, rp["meal"])
         if not src:
             what = rp["meal"] or "food"
             return {**result, "reply": f"I couldn't find any {what} logged on {src_day}."}
@@ -323,17 +318,17 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
                   "nutrients": e["nutrients"], "estimated": e["source"] == "estimate", "warn": False,
                   "candidates": []} for e in src]
         if body.commit:
-            logged = db.add_entries(day, target_meal, items)
-            return {**result, "logged": logged, "reply": describe_logged(target_meal, logged) + left_today_line(day)}
+            logged = db.add_entries(uid, day, target_meal, items)
+            return {**result, "logged": logged, "reply": describe_logged(target_meal, logged) + left_today_line(uid, day)}
         return {**result, "draft": {"day": day, "meal": target_meal, "items": items}, "reply": draft_reply(items)}
 
     if p["intent"] == "edit":
-        return {**result, **apply_edit(p["edit"], recent)}
+        return {**result, **apply_edit(uid, p["edit"], recent)}
 
     if p["intent"] == "question":
         await emit("answering")
         try:
-            reply = await llm.answer(body.text, question_context(now.date().isoformat()))
+            reply = await llm.answer(body.text, question_context(uid, now.date().isoformat()))
         except llm.LLMError as e:
             raise HTTPException(502, f"AI unavailable: {e}")
         return {**result, "reply": reply}
@@ -356,7 +351,7 @@ def _pick(recent: list[dict], name: str | None) -> list[dict]:
     return recent if len(recent) == 1 else []
 
 
-def apply_edit(edit: dict, recent: list[dict]) -> dict:
+def apply_edit(uid: int, edit: dict, recent: list[dict]) -> dict:
     if not recent:
         return {"reply": "There's nothing logged in the last few hours to change. Tap an entry to edit it."}
     targets = _pick(recent, edit["item"])
@@ -368,14 +363,14 @@ def apply_edit(edit: dict, recent: list[dict]) -> dict:
         return {"reply": f"Which one should change, {names}?"}
     if edit["remove"]:
         for e in targets:
-            db.delete_entry(e["id"])
+            db.delete_entry(uid, e["id"])
         return {"removed": [e["id"] for e in targets],
-                "reply": f"Removed {', '.join(e['name'] for e in targets)}." + left_today_line(targets[0]["day"])}
+                "reply": f"Removed {', '.join(e['name'] for e in targets)}." + left_today_line(uid, targets[0]["day"])}
     fields = {k: v for k, v in (("grams", edit["grams"]), ("meal", edit["meal"])) if v}
     if edit["grams"]:
         # Keep the label in step with the new amount ("3"), or drop it when only grams were given.
         fields["quantity"] = edit.get("quantity") or ""
-    updated = [db.update_entry(e["id"], fields) for e in targets]
+    updated = [db.update_entry(uid, e["id"], fields) for e in targets]
     parts = []
     for e in updated:
         bits = []
@@ -384,16 +379,16 @@ def apply_edit(edit: dict, recent: list[dict]) -> dict:
         if "meal" in fields:
             bits.append(f"moved to {e['meal']}")
         parts.append(f"{e['name']} ({'; '.join(bits)})")
-    return {"updated": updated, "reply": "Updated " + ", ".join(parts) + "." + left_today_line(updated[0]["day"])}
+    return {"updated": updated, "reply": "Updated " + ", ".join(parts) + "." + left_today_line(uid, updated[0]["day"])}
 
 
-@app.post("/api/message", dependencies=[Depends(auth)])
-async def message(body: MessageIn):
-    return await handle_message(body)
+@app.post("/api/message")
+async def message(body: MessageIn, user: User = CurrentUser):
+    return await handle_message(user["id"], body)
 
 
-@app.post("/api/message/stream", dependencies=[Depends(auth)])
-async def message_stream(body: MessageIn):
+@app.post("/api/message/stream")
+async def message_stream(body: MessageIn, user: User = CurrentUser):
     """Same as /api/message, as server-sent events: progress steps, then {"result": ...} or {"error": ...}.
     The app uses this to show what Morsel is doing while you wait."""
     queue: asyncio.Queue = asyncio.Queue()
@@ -403,7 +398,7 @@ async def message_stream(body: MessageIn):
 
     async def run() -> None:
         try:
-            await queue.put({"result": await handle_message(body, emit)})
+            await queue.put({"result": await handle_message(user["id"], body, emit)})
         except HTTPException as e:
             await queue.put({"error": e.detail})
         except Exception:
@@ -426,76 +421,77 @@ async def message_stream(body: MessageIn):
 
 # ---------- entries ----------
 
-@app.post("/api/entries", dependencies=[Depends(auth)])
-def add_entries(body: EntriesIn):
+@app.post("/api/entries")
+def add_entries(body: EntriesIn, user: User = CurrentUser):
+    uid = user["id"]
     day = (body.day or timeutil.today()).isoformat()
     meal = body.meal or default_meal_for(day)
     items = [i.model_dump(exclude={"lookup"}) for i in body.items]
-    logged = db.add_entries(day, meal, items)
+    logged = db.add_entries(uid, day, meal, items)
     for i, item in zip(body.items, items):
         if i.lookup:
-            foods.remember(i.lookup.model_dump(), item)
-    return {"logged": logged, "reply": describe_logged(meal, logged) + left_today_line(day)}
+            foods.remember(uid, i.lookup.model_dump(), item)
+    return {"logged": logged, "reply": describe_logged(meal, logged) + left_today_line(uid, day)}
 
 
-@app.get("/api/recent", dependencies=[Depends(auth)])
-def recent(limit: int = Query(8, ge=1, le=20)):
+@app.get("/api/recent")
+def recent(limit: int = Query(8, ge=1, le=20), user: User = CurrentUser):
     """Foods you logged lately, for one-tap re-logging."""
-    return {"items": db.recent_foods(limit)}
+    return {"items": db.recent_foods(user["id"], limit)}
 
 
-@app.patch("/api/entries/{entry_id}", dependencies=[Depends(auth)])
-def patch_entry(entry_id: int, body: EntryPatch):
+@app.patch("/api/entries/{entry_id}")
+def patch_entry(entry_id: int, body: EntryPatch, user: User = CurrentUser):
     fields = body.model_dump(exclude_none=True)
     if "day" in fields:
         fields["day"] = fields["day"].isoformat()
-    e = db.update_entry(entry_id, fields)
+    e = db.update_entry(user["id"], entry_id, fields)
     if not e:
         raise HTTPException(404, "Entry not found")
     return e
 
 
-@app.delete("/api/entries/{entry_id}", dependencies=[Depends(auth)])
-def delete_entry(entry_id: int):
-    if not db.delete_entry(entry_id):
+@app.delete("/api/entries/{entry_id}")
+def delete_entry(entry_id: int, user: User = CurrentUser):
+    if not db.delete_entry(user["id"], entry_id):
         raise HTTPException(404, "Entry not found")
     return {"ok": True}
 
 
-@app.get("/api/day", dependencies=[Depends(auth)])
-def get_day(date_: Optional[date] = Query(None, alias="date")):
-    return day_payload((date_ or timeutil.today()).isoformat())
+@app.get("/api/day")
+def get_day(date_: Optional[date] = Query(None, alias="date"), user: User = CurrentUser):
+    return day_payload(user["id"], (date_ or timeutil.today()).isoformat())
 
 
-@app.get("/api/search", dependencies=[Depends(auth)])
+@app.get("/api/search", dependencies=[CurrentUser])
 async def search(q: str = Query(min_length=2, max_length=120)):
     return {"results": await foods.search(q)}
 
 
 # ---------- weight, health sync, summary for the widget ----------
 
-@app.post("/api/weight", dependencies=[Depends(auth)])
-def add_weight(body: WeightIn):
-    s = db.get_settings()
+@app.post("/api/weight")
+def add_weight(body: WeightIn, user: User = CurrentUser):
+    s = db.get_settings(user["id"])
     unit = body.unit or s["weight_unit"]
     day = (body.day or timeutil.today()).isoformat()
-    db.set_weight(day, db.to_kg(body.value, unit))
+    db.set_weight(user["id"], day, db.to_kg(body.value, unit))
     return {"ok": True, "day": day}
 
 
-@app.delete("/api/weight/{day}", dependencies=[Depends(auth)])
-def delete_weight(day: date):
-    if not db.delete_weight(day.isoformat()):
+@app.delete("/api/weight/{day}")
+def delete_weight(day: date, user: User = CurrentUser):
+    if not db.delete_weight(user["id"], day.isoformat()):
         raise HTTPException(404, "No weight on that day")
     return {"ok": True}
 
 
-@app.get("/api/weights", dependencies=[Depends(auth)])
-def get_weights(days: int = Query(120, ge=7, le=3650)):
-    s = db.get_settings()
+@app.get("/api/weights")
+def get_weights(days: int = Query(120, ge=7, le=3650), user: User = CurrentUser):
+    s = db.get_settings(user["id"])
     unit = s["weight_unit"]
     since = (timeutil.today() - timedelta(days=days)).isoformat()
-    series = db.weights(since)
+    series = db.weights(user["id"], since)
     change = db.weight_change(series)
     return {
         "unit": unit,
@@ -505,51 +501,55 @@ def get_weights(days: int = Query(120, ge=7, le=3650)):
     }
 
 
-@app.post("/api/water", dependencies=[Depends(auth)])
-def add_water(body: WaterIn):
-    s = db.get_settings()
+@app.post("/api/water")
+def add_water(body: WaterIn, user: User = CurrentUser):
+    uid = user["id"]
+    s = db.get_settings(uid)
     day = (body.day or timeutil.today()).isoformat()
     ml = body.ml or (body.amount or 1) * llm.WATER_ML[body.unit or "glass"]
     if not 0 < ml <= 10000:
         raise HTTPException(422, "Water amount must be between 0 and 10 litres")
-    w = db.add_water(day, ml)
-    return {"logged": w, "reply": f"Logged {db.water_amount(ml, s['water_unit'])} of water." + water_line(day, s),
-            **water_payload(day, s)}
+    w = db.add_water(uid, day, ml)
+    return {"logged": w, "reply": f"Logged {db.water_amount(ml, s['water_unit'])} of water." + water_line(uid, day, s),
+            **water_payload(uid, day, s)}
 
 
-@app.delete("/api/water/{water_id}", dependencies=[Depends(auth)])
-def delete_water(water_id: int):
-    w = db.get_water(water_id)
-    if not w or not db.delete_water(water_id):
+@app.delete("/api/water/{water_id}")
+def delete_water(water_id: int, user: User = CurrentUser):
+    uid = user["id"]
+    w = db.get_water(uid, water_id)
+    if not w or not db.delete_water(uid, water_id):
         raise HTTPException(404, "Water entry not found")
-    return {"ok": True, **water_payload(w["day"], db.get_settings())}
+    return {"ok": True, **water_payload(uid, w["day"], db.get_settings(uid))}
 
 
-@app.post("/api/health", dependencies=[Depends(auth)])
-def health_sync(body: HealthIn):
+@app.post("/api/health")
+def health_sync(body: HealthIn, user: User = CurrentUser):
+    uid = user["id"]
     day = (body.day or timeutil.today()).isoformat()
-    s = db.get_settings()
+    s = db.get_settings(uid)
     saved = []
     if body.weight:
-        db.set_weight(day, db.to_kg(body.weight, body.weight_unit or s["weight_unit"]), source="health")
+        db.set_weight(uid, day, db.to_kg(body.weight, body.weight_unit or s["weight_unit"]), source="health")
         saved.append("weight")
     if body.steps is not None or body.active_kcal is not None:
-        db.set_activity(day, int(body.steps) if body.steps is not None else None, body.active_kcal)
+        db.set_activity(uid, day, int(body.steps) if body.steps is not None else None, body.active_kcal)
         saved.append("activity")
     return {"ok": True, "day": day, "saved": saved}
 
 
-@app.get("/api/summary", dependencies=[Depends(auth)])
-def summary():
+@app.get("/api/summary")
+def summary(user: User = CurrentUser):
     """Small payload for the home-screen widget."""
-    s = db.get_settings()
+    uid = user["id"]
+    s = db.get_settings(uid)
     unit = s["weight_unit"]
     today = timeutil.today().isoformat()
-    entries = db.entries_for(today)
+    entries = db.entries_for(uid, today)
     t = db.sum_nutrients(entries)
-    series = db.weights((timeutil.today() - timedelta(days=30)).isoformat())
+    series = db.weights(uid, (timeutil.today() - timedelta(days=30)).isoformat())
     change = db.weight_change(series)
-    act = db.activity_on(today) or {}
+    act = db.activity_on(uid, today) or {}
     return {
         "date": today,
         "kcal": {"eaten": round(t["kcal"]), "goal": round(s["kcal_goal"]), "left": round(s["kcal_goal"] - t["kcal"])},
@@ -558,7 +558,7 @@ def summary():
         "fat": {"eaten": round(t["fat"]), "goal": round(s["fat_goal"])},
         "entries": len(entries),
         "steps": act.get("steps"),
-        "water": {"ml": round(db.water_total(today)), "goal_ml": round(s["water_goal"]), "unit": s["water_unit"]},
+        "water": {"ml": round(db.water_total(uid, today)), "goal_ml": round(s["water_goal"]), "unit": s["water_unit"]},
         "weight": {
             "unit": unit,
             "latest": db.from_kg(series[-1]["kg"], unit) if series else None,
@@ -571,15 +571,15 @@ def summary():
 
 # ---------- settings ----------
 
-@app.get("/api/settings", dependencies=[Depends(auth)])
-def get_settings():
-    return {**db.get_settings(), "_server": server_info()}
+@app.get("/api/settings")
+def get_settings(user: User = CurrentUser):
+    return {**db.get_settings(user["id"]), "_server": server_info()}
 
 
-@app.put("/api/settings", dependencies=[Depends(auth)])
-def put_settings(body: SettingsIn):
+@app.put("/api/settings")
+def put_settings(body: SettingsIn, user: User = CurrentUser):
     values = body.model_dump(exclude_unset=True)
-    return {**db.save_settings(values), "_server": server_info()}
+    return {**db.save_settings(user["id"], values), "_server": server_info()}
 
 
 def server_info() -> dict:
@@ -588,12 +588,200 @@ def server_info() -> dict:
         "transcribe": voice.enabled(),
         "voice_status": voice.status(),
         "usda_demo_key": config.USDA_API_KEY == "DEMO_KEY",
+        "public_url": config.PUBLIC_URL,
+        "registration": config.REGISTRATION,
     }
+
+
+# ---------- accounts: sign in, sign up, first-run setup ----------
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=auth.MAX_PASSWORD)
+
+
+class SetupIn(Credentials):
+    code: str = Field(min_length=1, max_length=256)  # from the server log, or the old APP_TOKEN
+
+
+class RegisterIn(Credentials):
+    invite: Optional[str] = Field(None, max_length=128)
+
+
+class PasswordChange(BaseModel):
+    current: str = Field(min_length=1, max_length=auth.MAX_PASSWORD)
+    new: str = Field(min_length=1, max_length=auth.MAX_PASSWORD)
+
+
+class PasswordReset(BaseModel):
+    password: str = Field(min_length=1, max_length=auth.MAX_PASSWORD)
+
+
+class TokenIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+def user_out(u: dict) -> dict:
+    return {"id": u["id"], "username": u["username"], "is_admin": u["is_admin"]}
+
+
+def from_app(request: Request) -> None:
+    """Sign-in requests must come from the app itself (see auth.py), not a form on another site."""
+    if request.headers.get(auth.CSRF_HEADER) != "morsel":
+        raise HTTPException(403, "Missing the X-Requested-With: morsel header.")
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    """Who is signed in (if anyone), and whether the server still needs its first account."""
+    user = auth.cookie_user(request)
+    return {"user": user_out(user) if user else None, "needs_setup": db.user_count() == 0,
+            "registration": config.REGISTRATION}
+
+
+@app.post("/api/auth/setup")
+def first_setup(body: SetupIn, request: Request, response: Response):
+    """Create the first account, which is the admin and takes over any data from before accounts."""
+    from_app(request)
+    if db.user_count():
+        raise HTTPException(409, "Morsel is already set up. Sign in instead.")
+    auth.check_rate(request, "#setup")
+    if not auth.check_setup_code(body.code):
+        auth.note_failure(request, "#setup")
+        raise HTTPException(401, "Wrong setup code. It's in the server log, or use your old APP_TOKEN.")
+    username = auth.check_username(body.username)
+    user = db.create_user(username, auth.hash_password(auth.check_password(body.password)), is_admin=True, first=True)
+    if not user:
+        raise HTTPException(409, "Morsel is already set up. Sign in instead.")
+    auth.setup_code()  # forgets the code now that an account exists
+    log.info("Created the first account: %s", username)
+    auth.start_session(request, response, user)
+    return {"user": user_out(user)}
+
+
+@app.post("/api/auth/login")
+def login(body: Credentials, request: Request, response: Response):
+    from_app(request)
+    user = auth.authenticate(request, body.username.strip(), body.password)
+    auth.start_session(request, response, user)
+    return {"user": user_out(user)}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response, everywhere: bool = False):
+    """Sign this device out; with ?everywhere=true, every device signed in to this account."""
+    from_app(request)
+    user = auth.cookie_user(request)
+    if user and everywhere:
+        db.delete_sessions(user["id"])
+    auth.end_session(request, response)
+    return {"ok": True}
+
+
+@app.post("/api/auth/register")
+def register(body: RegisterIn, request: Request, response: Response):
+    from_app(request)
+    if not db.user_count():
+        raise HTTPException(409, "Create the first account with the setup code.")
+    if config.REGISTRATION == "closed":
+        raise HTTPException(403, "This server isn't taking new accounts.")
+    username = auth.check_username(body.username)
+    password = auth.check_password(body.password)
+    auth.check_rate(request, username)
+    if body.invite:
+        user, why = db.register_with_invite(auth.sha(body.invite.strip()), username, auth.hash_password(password))
+        if why == "invite":
+            auth.note_failure(request, username)
+            raise HTTPException(400, "This invite link has expired or was already used. Ask for a new one.")
+    elif config.REGISTRATION == "open":
+        user, why = db.create_user(username, auth.hash_password(password)), ""
+        why = "" if user else "taken"
+    else:
+        raise HTTPException(403, "New accounts need an invite link. Ask the person who runs this server.")
+    if why == "taken" or not user:
+        raise HTTPException(409, "That username is taken.")
+    log.info("New account: %s", username)
+    auth.start_session(request, response, user)
+    return {"user": user_out(user)}
+
+
+# ---------- your account: password and tokens for the widget and shortcuts ----------
+
+@app.get("/api/account")
+def account(user: User = CurrentUser):
+    return {"user": user_out(user), "tokens": db.list_tokens(user["id"])}
+
+
+@app.post("/api/account/password")
+def change_password(body: PasswordChange, request: Request, user: User = CurrentUser):
+    stored = db.password_hash_of(user["id"])
+    if not stored or not auth.verify_password(body.current, stored):
+        raise HTTPException(400, "Your current password is wrong.")
+    db.set_password(user["id"], auth.hash_password(auth.check_password(body.new)))
+    # Other devices have to sign in again with the new password; this one stays signed in.
+    db.delete_sessions(user["id"], keep=auth.session_id_hash(request))
+    return {"ok": True}
+
+
+@app.post("/api/account/tokens")
+def create_token(body: TokenIn, user: User = CurrentUser):
+    """A token for the widget, Siri shortcut or Health sync. It is shown once, here."""
+    token, token_hash, hint = auth.new_token()
+    meta = db.create_token(user["id"], body.name.strip(), token_hash, hint)
+    return {**meta, "token": token}
+
+
+@app.delete("/api/account/tokens/{token_id}")
+def revoke_token(token_id: int, user: User = CurrentUser):
+    if not db.delete_token(user["id"], token_id):
+        raise HTTPException(404, "Token not found")
+    return {"ok": True}
+
+
+# ---------- admin: people, invites, password resets ----------
+
+@app.get("/api/admin/users")
+def admin_users(user: User = AdminUser):
+    return {"users": db.list_users(), "invites": db.list_invites(), "registration": config.REGISTRATION}
+
+
+@app.post("/api/admin/invites")
+def admin_invite(user: User = AdminUser):
+    """A one-time invite code, good for a week. The app turns it into a link: <address>/?invite=<code>."""
+    if config.REGISTRATION == "closed":
+        raise HTTPException(409, "New accounts are turned off (REGISTRATION=closed in .env).")
+    code, inv = auth.new_invite(user)
+    return {**inv, "code": code}
+
+
+@app.delete("/api/admin/invites/{invite_id}")
+def admin_cancel_invite(invite_id: int, user: User = AdminUser):
+    if not db.delete_invite(invite_id):
+        raise HTTPException(404, "Invite not found")
+    return {"ok": True}
+
+
+@app.post("/api/admin/users/{user_id}/password")
+def admin_reset_password(user_id: int, body: PasswordReset, user: User = AdminUser):
+    if not db.set_password(user_id, auth.hash_password(auth.check_password(body.password))):
+        raise HTTPException(404, "No such account")
+    if user_id != user["id"]:
+        db.delete_sessions(user_id)
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, user: User = AdminUser):
+    if user_id == user["id"]:
+        raise HTTPException(400, "You can't remove your own account.")
+    if not db.delete_user(user_id):
+        raise HTTPException(404, "No such account")
+    return {"ok": True}
 
 
 # ---------- voice: speech-to-text for the web app's mic ----------
 
-@app.post("/api/transcribe", dependencies=[Depends(auth)])
+@app.post("/api/transcribe", dependencies=[CurrentUser])
 def transcribe(file: UploadFile = File(...)):
     if not voice.enabled():
         raise HTTPException(404, "Voice is turned off on the server (WHISPER_MODEL=off)")
@@ -627,20 +815,28 @@ def asset_version() -> str:
 
 @app.get("/", include_in_schema=False)
 @app.get("/index.html", include_in_schema=False)
-def index():
+def index(request: Request):
     # The page links to /style.css?v=<hash> and /app.js?v=<hash>, so after an update the phone always loads
     # the matching files instead of an old copy it kept (iOS home-screen apps hold on to CSS stubbornly).
-    icon = db.get_settings().get("app_icon", "light")
+    user = auth.cookie_user(request)
+    icon = db.get_settings(user["id"]).get("app_icon", "light") if user else "light"
     html = ((WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
             .replace("__ICON_SUFFIX__", "-dark" if icon == "dark" else "").replace("__ICON__", icon))
     return HTMLResponse(html)
 
 
+@app.get("/widget/morsel-widget.js", include_in_schema=False)
+def widget_script():
+    # The Scriptable widget, unfilled. Settings fetches it and fills in the address and a token for you.
+    return FileResponse(config.ROOT / "widget" / "morsel-widget.js", media_type="text/javascript")
+
+
 @app.get("/manifest.webmanifest", include_in_schema=False)
-def manifest():
-    # Android and desktop installs take their icon from here, so it follows the App icon setting too.
+def manifest(icon: str = "light"):
+    # Android and desktop installs take their icon from here. Browsers fetch the manifest without cookies,
+    # so the page passes the signed-in person's App icon setting along as ?icon=.
     data = json.loads((WEB_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
-    if db.get_settings().get("app_icon") == "dark":
+    if icon == "dark":
         for icon in data.get("icons", []):
             icon["src"] = icon["src"].replace("/icon-", "/icon-dark-")
     return Response(json.dumps(data), media_type="application/manifest+json")

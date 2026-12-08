@@ -212,7 +212,7 @@ def _same_quantity(a, b) -> bool:
     return norm(a) == norm(b)
 
 
-def remember(lookup: dict, item: dict) -> None:
+def remember(uid: int, lookup: dict, item: dict) -> None:
     """Called when items are logged: remember the match kept for this food."""
     if item.get("source") not in ("usda", "off") or not item.get("source_id"):
         return
@@ -223,7 +223,7 @@ def remember(lookup: dict, item: dict) -> None:
         "grams": item.get("grams"),
     }
     for key in pref_keys(lookup):
-        db.pref_put(key, data)
+        db.pref_put(uid, key, data)
 
 
 def _cached_candidates(query: str, scoring_query: str, branded: bool) -> list[dict]:
@@ -237,7 +237,7 @@ def _cached_candidates(query: str, scoring_query: str, branded: bool) -> list[di
     return out
 
 
-async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
+async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
     """Turn one parsed item into a draft row with per-100 g nutrition and alternative matches."""
     query = (item.get("search") or "").strip()
     brand = (item.get("brand") or "").strip()
@@ -252,7 +252,7 @@ async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
     lookup = {"name": item.get("name"), "search": query, "brand": brand or None}
     cands: list[dict] = []
 
-    pref = next((p for k in pref_keys(lookup) if (p := db.pref_get(k))), None)
+    pref = next((p for k in pref_keys(lookup) if (p := db.pref_get(uid, k))), None)
     if pref:
         return _from_pref(item, lookup, pref, query, scoring_query, user_kcal)
 
@@ -339,9 +339,9 @@ def _from_pref(item: dict, lookup: dict, pref: dict, query: str, scoring_query: 
     }
 
 
-async def resolve_items(items: list[dict]) -> list[dict]:
+async def resolve_items(uid: int, items: list[dict]) -> list[dict]:
     async with httpx.AsyncClient(timeout=12) as client:
-        return list(await asyncio.gather(*(resolve_item(client, it) for it in items)))
+        return list(await asyncio.gather(*(resolve_item(client, uid, it) for it in items)))
 
 
 async def search(query: str) -> list[dict]:

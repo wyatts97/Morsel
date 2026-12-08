@@ -16,7 +16,7 @@ const SOURCE_LABEL = { usda: 'USDA', off: 'Open Food Facts', estimate: 'AI estim
 const unitOf = (it) => (it.source === 'manual' ? 'kcal' : 'g');
 
 const state = { tab: 'today', day: null, today: null, data: null, settings: null, draft: null, draftMsg: null,
-  weights: null, busy: false, recents: [] };
+  weights: null, busy: false, recents: [], user: null, auth: null, account: null, admin: null };
 
 // ---------- utils ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -49,27 +49,26 @@ const longDate = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString(undefin
 const nutLine = (n) => `<b>${fmt(n.kcal)}</b> kcal · <span class="p">${fmt(n.protein)}p</span> <span class="c">${fmt(n.carbs)}c</span> <span class="f">${fmt(n.fat)}f</span>`;
 
 // ---------- API ----------
-const getToken = () => localStorage.getItem('morsel.token') || '';
+// The app is signed in with a session cookie. The X-Requested-With header tells the server the request comes
+// from the app itself, which a page on another site can't fake.
 
-// fetch with the token and error handling; returns the Response.
+// fetch with the sign-in and error handling; returns the Response.
 async function request(path, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
+  const headers = { 'X-Requested-With': 'morsel', ...(opts.headers || {}) };
   let body = opts.body;
   if (body && !(body instanceof FormData) && typeof body !== 'string') {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
-  const token = getToken();
-  if (token) headers.Authorization = 'Bearer ' + token;
   let r;
   try {
-    r = await fetch(path, { ...opts, headers, body });
+    r = await fetch(path, { ...opts, headers, body, credentials: 'same-origin' });
   } catch {
     throw new Error("Can't reach your Morsel server.");
   }
-  if (r.status === 401) {
-    openTokenSheet();
-    throw new Error('Enter your app token to continue.');
+  if (r.status === 401 && !path.startsWith('/api/auth/') && !path.startsWith('/api/account/password')) {
+    showAuth('login', { expired: true }); // signed out elsewhere, or the session ran out
+    throw new Error('Please sign in.');
   }
   if (!r.ok) {
     let detail = r.statusText;
@@ -126,6 +125,7 @@ async function streamMessage(body, onStage) {
 // ---------- toast ----------
 let toastTimer, toastAction = null;
 function toast(text, isErr = false, action = null) {
+  if (isErr && document.body.classList.contains('signed-out')) return; // the sign-in page says what's wrong
   const t = $('#toast');
   t.innerHTML = `<span>${esc(text)}</span>${action ? `<button class="toast-act">${esc(action.label)}</button>` : ''}`;
   toastAction = action;
@@ -311,25 +311,27 @@ async function removeWater(id, announce = false) {
 // ---------- chat ----------
 // Today's conversation sits under your meals: what you said, Morsel's progress while it works, and its
 // replies, including the foods it found with Log it / Edit buttons. Kept on this phone until midnight.
-const CHAT_KEY = 'morsel.chat';
+// Each account keeps its own chat on this device, so people sharing a phone or iPad don't see each other's.
+const chatKey = () => 'morsel.chat.' + (state.user?.username || '').toLowerCase();
 function localDay() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-const chat = (() => {
+let chat = { date: localDay(), msgs: [] };
+function loadChat() {
   try {
-    const c = JSON.parse(localStorage.getItem(CHAT_KEY));
-    if (c && c.date === localDay() && Array.isArray(c.msgs)) return c;
+    const c = JSON.parse(localStorage.getItem(chatKey()));
+    if (c && c.date === localDay() && Array.isArray(c.msgs)) { chat = c; return; }
   } catch {}
-  return { date: localDay(), msgs: [] };
-})();
+  chat = { date: localDay(), msgs: [] };
+}
 let msgSeq = Date.now();
 
 function saveChat() {
   if (chat.date !== localDay()) { chat.date = localDay(); chat.msgs = chat.msgs.filter((m) => m.kind === 'thinking'); } // new day, new chat
   chat.msgs = chat.msgs.slice(-40);
   const keep = chat.msgs.filter((m) => m.kind !== 'thinking');
-  try { localStorage.setItem(CHAT_KEY, JSON.stringify({ date: chat.date, msgs: keep })); } catch {}
+  if (state.user) try { localStorage.setItem(chatKey(), JSON.stringify({ date: chat.date, msgs: keep })); } catch {}
 }
 
 function addMsg(m, before = null) {
@@ -893,13 +895,31 @@ async function deleteWeight(day) {
 // ---------- settings ----------
 async function loadSettings() {
   try {
-    state.settings = await api('/api/settings');
+    const [settings, account, admin] = await Promise.all([
+      api('/api/settings'),
+      api('/api/account'),
+      state.user?.is_admin ? api('/api/admin/users') : Promise.resolve(null),
+    ]);
+    Object.assign(state, { settings, account, admin });
     setupMic();
     if (state.tab === 'settings') renderSettings();
   } catch (e) {
     if (state.tab === 'settings') renderSettings();
     toast(e.message, true);
   }
+}
+
+// Where phones reach this server: PUBLIC_URL from .env, else the address this page was opened at.
+const publicUrl = () => (state.settings?._server?.public_url || location.origin).replace(/\/+$/, '');
+// Server times are UTC, "YYYY-MM-DD HH:MM:SS".
+function when(sqlTime) {
+  if (!sqlTime) return '';
+  const d = new Date(sqlTime.replace(' ', 'T') + 'Z');
+  const sameDay = (a, b) => a.toDateString() === b.toDateString();
+  if (sameDay(d, new Date())) return 'today';
+  if (sameDay(d, new Date(Date.now() - 86400000))) return 'yesterday';
+  const old = Date.now() - d > 300 * 86400000;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: old ? 'numeric' : undefined });
 }
 
 function renderSettings() {
@@ -925,6 +945,10 @@ function renderSettings() {
         </div>
         <button class="btn primary" style="width:100%">Save goals</button>
       </section></form>
+      ${accountSection()}
+      ${connectSection()}
+      ${devicesSection()}
+      ${peopleSection()}
       <h2>App icon</h2>
       <section class="card">
         <div class="iconpick" role="radiogroup" aria-label="App icon">
@@ -937,7 +961,7 @@ function renderSettings() {
           <li><b>iPhone:</b> press and hold Morsel on your home screen, then Remove App › Delete from Home Screen.</li>
           <li>Open your Morsel address in Safari and pull down to reload, so it picks up the new icon.</li>
           <li>Tap Share › Add to Home Screen › Add.</li>
-          <li>Open Morsel. If it asks for your app token, paste it again. Your food and weight history lives on your server, so nothing is lost.</li>
+          <li>Open Morsel and sign in again. Your food and weight history lives on your server, so nothing is lost.</li>
         </ol>
         <p class="steps-intro"><b>Android:</b> uninstall Morsel, open it in Chrome, then choose Install app from the ⋮ menu.</p>
       </section>
@@ -950,16 +974,9 @@ function renderSettings() {
       </section>` : ''}
     <h2>This device</h2>
     <section class="card">
-      <div class="field"><label for="tok">App token</label><input id="tok" type="password" value="${esc(getToken())}" autocomplete="off"></div>
-      <button class="btn" id="savetok" style="width:100%">Save token</button>
-      <label class="toggle"><input type="checkbox" id="speak" ${speakEnabled() ? 'checked' : ''}> Read replies aloud after I talk</label>
+      <label class="toggle" style="margin-top:0"><input type="checkbox" id="speak" ${speakEnabled() ? 'checked' : ''}> Read replies aloud after I talk</label>
     </section>`;
   $('#speak').addEventListener('change', (e) => localStorage.setItem('morsel.speak', e.target.checked ? '1' : '0'));
-  $('#savetok').addEventListener('click', () => {
-    localStorage.setItem('morsel.token', $('#tok').value.trim());
-    toast('Token saved.');
-    loadSettings();
-  });
   view.querySelectorAll('input[name=appicon]').forEach((r) => r.addEventListener('change', async () => {
     try {
       state.settings = await api('/api/settings', { method: 'PUT', body: { app_icon: r.value } });
@@ -987,6 +1004,299 @@ function renderSettings() {
       state.data = null;
     } catch (err) { toast(err.message, true); }
   });
+  if (s) bindAccountSections();
+}
+
+// ---------- settings: your account ----------
+function accountSection() {
+  const u = state.user;
+  if (!u) return '';
+  return `
+    <h2>Account</h2>
+    <section class="card">
+      <div class="acct">
+        <span class="avatar" aria-hidden="true">${esc(u.username[0])}</span>
+        <span class="who"><b>${esc(u.username)}</b>${u.is_admin ? '<span class="badge">Admin</span>' : ''}
+          <small>Signed in on this device</small></span>
+      </div>
+      <details class="disclose" id="pwbox"><summary>Change password</summary><div class="inner">
+        <form id="pwform" autocomplete="on">
+          <input type="text" name="username" autocomplete="username" value="${esc(u.username)}" hidden>
+          <div class="field"><label for="pw_cur">Current password</label><input id="pw_cur" type="password" autocomplete="current-password" required></div>
+          <div class="field"><label for="pw_new">New password</label><input id="pw_new" type="password" autocomplete="new-password" minlength="8" required></div>
+          <button class="btn primary full">Change password</button>
+          <p class="form-err" id="pw_err" role="alert"></p>
+        </form>
+        <p class="note">Other phones and computers signed in to your account will need to sign in again.</p>
+      </div></details>
+      <div class="btnrow"><button class="btn" id="signout">Sign out</button><button class="btn" id="signout_all">Sign out everywhere</button></div>
+    </section>`;
+}
+
+// ---------- settings: widget and shortcuts, filled in for you ----------
+function connectSection() {
+  const url = esc(publicUrl());
+  return `
+    <h2>Widget &amp; shortcuts</h2>
+    <section class="card setup">
+      <details class="disclose" id="wbox"><summary>iPhone widget <small>Scriptable</small></summary><div class="inner">
+        <p class="note">Makes the widget script with your address and a new token already filled in. Copy it into the free Scriptable app.</p>
+        <div class="field"><label for="w_server">Morsel address</label><input id="w_server" type="url" inputmode="url" autocapitalize="none" value="${url}"></div>
+        <div class="grid2">
+          <div class="field"><label for="w_tap">When tapped</label><select id="w_tap">
+            <option value="log">Run a shortcut</option><option value="open">Open Morsel</option></select></div>
+          <div class="field"><label for="w_sc">Shortcut name</label><input id="w_sc" value="Log Food"></div>
+        </div>
+        <details class="disclose minor"><summary>Cloudflare Access (only if you use it)</summary><div class="inner">
+          <div class="field"><label for="w_cfid">CF-Access-Client-Id</label><input id="w_cfid" autocapitalize="none" autocomplete="off"></div>
+          <div class="field"><label for="w_cfsec">CF-Access-Client-Secret</label><input id="w_cfsec" type="password" autocomplete="off"></div>
+        </div></details>
+        <button class="btn primary full" id="w_make">Create widget script</button>
+        <div id="w_out"></div>
+      </div></details>
+      <details class="disclose" id="sbox"><summary>Siri, Action button &amp; Health <small>Shortcuts</small></summary><div class="inner">
+        <p class="note">Makes a token for the iOS Shortcuts app, and shows what to put in each shortcut's <b>Get Contents of URL</b> step.</p>
+        <div class="field"><label for="s_server">Morsel address</label><input id="s_server" type="url" inputmode="url" autocapitalize="none" value="${url}"></div>
+        <button class="btn primary full" id="s_make">Create shortcut token</button>
+        <div id="s_out"></div>
+      </div></details>
+    </section>`;
+}
+
+function devicesSection() {
+  const tokens = state.account?.tokens || [];
+  return `
+    <h2>Connected devices</h2>
+    <section class="card list" id="devices" style="padding:0">
+      ${tokens.map((t) => `<div class="entry">
+        <span class="en"><div>${esc(t.name)}</div>
+          <small>${esc(t.hint)} · made ${when(t.created_at)} · ${t.last_used_at ? 'used ' + when(t.last_used_at) : 'not used yet'}</small></span>
+        <button class="icon" data-revoke="${t.id}" data-name="${esc(t.name)}" aria-label="Revoke ${esc(t.name)}">✕</button></div>`).join('')
+      || '<div class="empty" style="padding:20px">No tokens yet. The widget and shortcut setups above each make one.</div>'}
+    </section>`;
+}
+
+// ---------- settings: people (admins only) ----------
+function peopleSection() {
+  const a = state.admin;
+  if (!a) return '';
+  const me = state.user.id;
+  return `
+    <h2>People</h2>
+    <section class="card list" style="padding:0">
+      ${a.users.map((u) => `<div class="entry">
+        <span class="en"><div>${esc(u.username)}${u.is_admin ? '<span class="badge">Admin</span>' : ''}${u.id === me ? ' <span class="muted" style="font-size:13px">(you)</span>' : ''}</div>
+          <small>Joined ${when(u.created_at)} · ${u.last_seen_at ? 'last seen ' + when(u.last_seen_at) : 'never signed in'}</small></span>
+        ${u.id === me ? '' : `<button class="icon" data-person="${u.id}" aria-label="Manage ${esc(u.username)}">⋯</button>`}</div>`).join('')}
+    </section>
+    <section class="card" style="margin-top:12px">
+      ${a.registration === 'closed' ? '<p class="note" style="margin:0">New accounts are turned off (REGISTRATION=closed in .env).</p>' : `
+        <p class="note">${a.registration === 'open'
+          ? 'Anyone who can reach this server can make an account (REGISTRATION=open). You can also send an invite link.'
+          : 'New people need an invite link. Each one works once, for 7 days.'}</p>
+        <button class="btn primary full" id="invite">Create invite link</button>
+        <div id="inv_out"></div>
+        ${a.invites.length ? `<p class="kv">Unused invites</p>
+          <div class="list">${a.invites.map((i) => `<div class="entry" style="padding:8px 2px">
+            <span class="en"><div style="font-size:14px">Made ${when(i.created_at)} by ${esc(i.created_by || '?')}</div><small>Expires ${when(i.expires_at)}</small></span>
+            <button class="icon" data-uninvite="${i.id}" aria-label="Cancel invite">✕</button></div>`).join('')}</div>` : ''}`}
+    </section>`;
+}
+
+function bindAccountSections() {
+  $('#signout')?.addEventListener('click', () => signOut(false));
+  $('#signout_all')?.addEventListener('click', () => {
+    if (confirm('Sign out on every phone and computer, including this one? Widgets and shortcuts keep working.')) signOut(true);
+  });
+  $('#pwform')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('#pw_err');
+    err.textContent = '';
+    try {
+      await api('/api/account/password', { method: 'POST', body: { current: $('#pw_cur').value, new: $('#pw_new').value } });
+      e.target.reset();
+      $('#pwbox').open = false;
+      toast('Password changed.');
+    } catch (ex) { err.textContent = ex.message; }
+  });
+  $('#w_make')?.addEventListener('click', makeWidgetScript);
+  $('#s_make')?.addEventListener('click', makeShortcutToken);
+  $('#invite')?.addEventListener('click', makeInvite);
+}
+
+// One listener for the buttons in Settings' lists and outputs, which are redrawn as things change.
+view.addEventListener('click', async (e) => {
+  if (state.tab !== 'settings') return;
+  const copy = e.target.closest('[data-copy]');
+  if (copy) {
+    const el = $(copy.dataset.copy);
+    const ok = await copyText(el.value ?? el.textContent);
+    toast(ok ? 'Copied.' : "Couldn't copy. Select the text and copy it yourself.", !ok);
+    return;
+  }
+  const share = e.target.closest('[data-share]');
+  if (share) {
+    try { await navigator.share({ title: 'Join me on Morsel', url: $(share.dataset.share).value }); } catch {}
+    return;
+  }
+  const rv = e.target.closest('[data-revoke]');
+  if (rv) {
+    if (!confirm(`Revoke “${rv.dataset.name}”? Anything using it stops working until you give it a new token.`)) return;
+    try { await api(`/api/account/tokens/${rv.dataset.revoke}`, { method: 'DELETE' }); toast('Token revoked.'); loadAccountQuietly(); }
+    catch (ex) { toast(ex.message, true); }
+    return;
+  }
+  const ui = e.target.closest('[data-uninvite]');
+  if (ui) {
+    try { await api(`/api/admin/invites/${ui.dataset.uninvite}`, { method: 'DELETE' }); toast('Invite cancelled.'); loadSettings(); }
+    catch (ex) { toast(ex.message, true); }
+    return;
+  }
+  const p = e.target.closest('[data-person]');
+  if (p) openPerson(state.admin.users.find((u) => u.id === +p.dataset.person));
+});
+
+// navigator.clipboard needs https (or localhost); fall back to the older copy command elsewhere.
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.append(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
+
+function cleanServer(id) {
+  const v = $(id).value.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^\s/]+/i.test(v)) throw new Error('Enter the full address, starting with https://');
+  return v;
+}
+
+// Fills in the settings at the top of the widget script, leaving its comments in place.
+function fillWidget(src, o) {
+  const set = (name, val) => {
+    src = src.replace(new RegExp(`^(const ${name} = )"[^"\\n]*"`, 'm'), (_, head) => head + JSON.stringify(val));
+  };
+  set('SERVER', o.server);
+  set('TOKEN', o.token);
+  set('TAP', o.tap);
+  set('SHORTCUT_NAME', o.shortcut);
+  if (o.cfId && o.cfSecret) {
+    const headers = JSON.stringify({ 'CF-Access-Client-Id': o.cfId, 'CF-Access-Client-Secret': o.cfSecret }, null, 2);
+    src = src.replace(/^const EXTRA_HEADERS = \{[\s\S]*?^\};/m, () => `const EXTRA_HEADERS = ${headers};`);
+  }
+  return src;
+}
+
+async function makeWidgetScript(e) {
+  const btn = e.currentTarget;
+  try {
+    const server = cleanServer('#w_server');
+    btn.disabled = true;
+    const [template, t] = await Promise.all([
+      request('/widget/morsel-widget.js').then((r) => r.text()),
+      api('/api/account/tokens', { method: 'POST', body: { name: 'iPhone widget' } }),
+    ]);
+    const script = fillWidget(template, {
+      server, token: t.token, tap: $('#w_tap').value, shortcut: $('#w_sc').value.trim() || 'Log Food',
+      cfId: $('#w_cfid').value.trim(), cfSecret: $('#w_cfsec').value.trim(),
+    });
+    $('#w_out').innerHTML = `
+      <p class="kv" style="margin-top:14px"><b>Your widget script</b></p>
+      <p class="note">It contains a new token, <b>iPhone widget</b>, that can read and log to your Morsel, so don't share it.
+        It's only shown now; if you lose it, make another.</p>
+      <textarea class="code" id="w_code" readonly spellcheck="false">${esc(script)}</textarea>
+      <button class="btn primary full" data-copy="#w_code">Copy script</button>
+      <ol class="steps">
+        <li>Install <b>Scriptable</b> from the App Store and open it.</li>
+        <li>Tap <b>+</b>, paste the script, and name it <b>Morsel</b>.</li>
+        <li>On your home screen, add a <b>Scriptable</b> widget (small or medium), tap it while editing, and pick the Morsel script. Lock-screen widgets work the same way.</li>
+      </ol>`;
+    loadAccountQuietly();
+  } catch (ex) { toast(ex.message, true); }
+  btn.disabled = false;
+}
+
+async function makeShortcutToken(e) {
+  const btn = e.currentTarget;
+  try {
+    const server = cleanServer('#s_server');
+    btn.disabled = true;
+    const t = await api('/api/account/tokens', { method: 'POST', body: { name: 'Shortcuts' } });
+    const row = (id, label, value) => `<p class="kv">${label}</p>
+      <div class="copyrow"><input id="${id}" readonly value="${esc(value)}"><button class="btn" data-copy="#${id}">Copy</button></div>`;
+    $('#s_out').innerHTML = `
+      <p class="note" style="margin-top:14px">This token, <b>Shortcuts</b>, can read and log to your Morsel. It's only shown now.</p>
+      ${row('s_auth', 'Header <b>Authorization</b> (Method POST, Request Body JSON)', 'Bearer ' + t.token)}
+      ${row('s_msg', '<b>Log Food</b> (Siri, Action button): URL', server + '/api/message')}
+      <p class="note">JSON body: <b>text</b> = Dictated Text, <b>commit</b> = true (Boolean). Then <b>Show Result</b> with the <b>reply</b> value.</p>
+      ${row('s_health', '<b>Health sync</b> (daily automation): URL', server + '/api/health')}
+      <p class="note">JSON body: <b>weight</b>, <b>steps</b>, <b>active_kcal</b> (Numbers from Find Health Samples). Leave out any you don't track.</p>`;
+    loadAccountQuietly();
+  } catch (ex) { toast(ex.message, true); }
+  btn.disabled = false;
+}
+
+async function makeInvite(e) {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const inv = await api('/api/admin/invites', { method: 'POST' });
+    const link = `${publicUrl()}/?invite=${encodeURIComponent(inv.code)}`;
+    $('#inv_out').innerHTML = `
+      <div class="copyrow" style="margin-top:12px"><input id="inv_link" readonly value="${esc(link)}">
+        <button class="btn" data-copy="#inv_link">Copy</button>
+        ${navigator.share ? '<button class="btn" data-share="#inv_link">Share</button>' : ''}</div>
+      <p class="note">Send this to the person you're inviting. It works once, for 7 days.</p>`;
+  } catch (ex) { toast(ex.message, true); }
+  btn.disabled = false;
+}
+
+// Refresh the token list without redrawing the page, which would lose a script or token being shown.
+async function loadAccountQuietly() {
+  try {
+    state.account = await api('/api/account');
+    const tmp = document.createElement('div');
+    tmp.innerHTML = devicesSection();
+    $('#devices')?.replaceWith(tmp.querySelector('#devices'));
+  } catch {}
+}
+
+function openPerson(u) {
+  if (!u) return;
+  openSheet(`
+    <h3>${esc(u.username)}</h3>
+    <div class="sub">Joined ${when(u.created_at)}${u.is_admin ? ' · admin' : ''}</div>
+    <form id="resetpw">
+      <div class="field"><label for="rp_new">New password</label>
+        <input id="rp_new" type="password" autocomplete="new-password" minlength="8" required></div>
+      <button class="btn primary full">Set new password</button>
+      <p class="note" style="margin-top:8px">They'll be signed out everywhere and can sign in with the new password.</p>
+    </form>
+    <button class="btn danger full" id="rmuser" style="margin-top:8px">Remove ${esc(u.username)}</button>`);
+  $('#resetpw').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/admin/users/${u.id}/password`, { method: 'POST', body: { password: $('#rp_new').value } });
+      closeSheet();
+      toast(`New password set for ${u.username}.`);
+    } catch (ex) { toast(ex.message, true); }
+  });
+  $('#rmuser').addEventListener('click', async () => {
+    if (!confirm(`Remove ${u.username} and all their food, water and weight history? This can't be undone.`)) return;
+    try {
+      await api(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+      closeSheet();
+      toast(`Removed ${u.username}.`);
+      loadSettings();
+    } catch (ex) { toast(ex.message, true); }
+  });
 }
 
 // Point this page's home-screen icon links at the chosen icon now, so Add to Home Screen picks it up even
@@ -997,18 +1307,79 @@ function setIconLinks(icon) {
   $('link[rel=manifest]').href = `/manifest.webmanifest?icon=${dark ? 'dark' : 'light'}`;
 }
 
-function openTokenSheet() {
-  if (!sheet.hidden && $('#tokin')) return;
-  openSheet(`
-    <h3>Connect to your server</h3>
-    <div class="sub">Paste the APP_TOKEN from your server's .env file. It stays on this phone.</div>
-    <div class="field"><input id="tokin" type="password" autocomplete="off" placeholder="App token"></div>
-    <div class="row"><button class="btn primary" id="tokgo">Connect</button></div>`);
-  $('#tokgo').addEventListener('click', () => {
-    localStorage.setItem('morsel.token', $('#tokin').value.trim());
-    closeSheet();
-    setTab(state.tab);
-  });
+// ---------- sign in, sign up, first-run setup ----------
+const authView = $('#auth');
+
+function showAuth(mode, opts = {}) {
+  if (document.body.classList.contains('signed-out') && authView.dataset.mode === mode) return;
+  document.body.classList.add('signed-out');
+  closeSheet();
+  authView.dataset.mode = mode;
+  const reg = state.auth?.registration || 'invite';
+  const invite = opts.invite || authView.dataset.invite || '';
+  authView.dataset.invite = invite;
+  const sub = {
+    setup: 'Welcome! Create the first account. It can invite other people, and anything logged before accounts becomes yours.',
+    login: opts.expired ? 'You were signed out. Sign in to carry on.' : 'Sign in to your food log.',
+    register: invite ? "You've been invited. Pick a username and password." : 'Create your account.',
+  }[mode];
+  const button = { setup: 'Create account', login: 'Sign in', register: 'Create account' }[mode];
+  const canRegister = mode === 'login' && reg !== 'closed' && (reg === 'open' || invite);
+  authView.innerHTML = `
+    <div class="auth">
+      <div class="auth-head">
+        <img src="/icon-192.png" alt="" width="76" height="76">
+        <h1>Morsel</h1>
+        <p>${esc(sub)}</p>
+      </div>
+      <form class="card" id="authform" autocomplete="on" novalidate>
+        ${mode === 'setup' ? `
+          <div class="field"><label for="a_code">Setup code</label>
+            <input id="a_code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required></div>
+          <p class="hint">Printed in the server log when Morsel starts (<code>docker compose logs morsel</code>). Your old APP_TOKEN works too.</p>` : ''}
+        <div class="field"><label for="a_user">Username</label>
+          <input id="a_user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></div>
+        <div class="field"><label for="a_pass">Password</label>
+          <input id="a_pass" name="password" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" required></div>
+        ${mode !== 'login' ? '<p class="hint">At least 8 characters.</p>' : ''}
+        <button class="btn primary" id="a_go">${button}</button>
+        <p class="form-err" id="a_err" role="alert"></p>
+      </form>
+      <p class="auth-switch">${canRegister ? 'New here? <button class="link" data-auth="register">Create an account</button>' : ''}
+        ${mode === 'register' ? 'Already have an account? <button class="link" data-auth="login">Sign in</button>' : ''}
+        ${mode === 'login' && !canRegister ? 'Need an account? Ask the person who runs this server for an invite link.' : ''}</p>
+    </div>`;
+  $('#authform').addEventListener('submit', (e) => { e.preventDefault(); submitAuth(mode); });
+  setTimeout(() => $(mode === 'setup' ? '#a_code' : '#a_user')?.focus(), 50);
+}
+
+authView.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-auth]');
+  if (b) showAuth(b.dataset.auth);
+});
+
+async function submitAuth(mode) {
+  const err = $('#a_err');
+  const go = $('#a_go');
+  err.textContent = '';
+  const body = { username: $('#a_user').value.trim(), password: $('#a_pass').value };
+  if (!body.username || !body.password) { err.textContent = 'Enter a username and password.'; return; }
+  if (mode === 'setup') body.code = $('#a_code').value.trim();
+  if (mode === 'register' && authView.dataset.invite) body.invite = authView.dataset.invite;
+  go.disabled = true;
+  try {
+    await api(`/api/auth/${mode}`, { method: 'POST', body });
+    // A fresh page load starts clean for this account: its chat, settings and home-screen icon.
+    location.replace('/');
+  } catch (ex) {
+    err.textContent = ex.message;
+    go.disabled = false;
+  }
+}
+
+async function signOut(everywhere) {
+  try { await api('/api/auth/logout' + (everywhere ? '?everywhere=true' : ''), { method: 'POST' }); } catch {}
+  location.replace('/');
 }
 
 // ---------- voice ----------
@@ -1191,8 +1562,28 @@ window.addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.tab === 'today' && sheet.hidden) loadDay(state.day);
+  if (document.visibilityState === 'visible' && state.user && state.tab === 'today' && sheet.hidden) loadDay(state.day);
 });
-setTab('today');
-loadRecents();
-api('/api/settings').then((s) => { state.settings = s; setupMic(); }).catch(() => {});
+
+async function boot() {
+  // From before accounts: the app token and the shared chat aren't used any more.
+  localStorage.removeItem('morsel.token');
+  localStorage.removeItem('morsel.chat');
+  const invite = new URLSearchParams(location.search).get('invite');
+  if (invite) history.replaceState(null, '', location.pathname);
+  try {
+    state.auth = await api('/api/auth/status');
+  } catch (e) {
+    view.innerHTML = `<div class="card empty"><b>Not connected</b>${esc(e.message)}</div>`;
+    return;
+  }
+  const { user, needs_setup: needsSetup } = state.auth;
+  if (!user) return showAuth(needsSetup ? 'setup' : invite ? 'register' : 'login', { invite });
+  if (invite) toast(`You're already signed in as ${user.username}. Sign out first to use the invite.`);
+  state.user = user;
+  loadChat();
+  setTab('today');
+  loadRecents();
+  api('/api/settings').then((s) => { state.settings = s; setupMic(); }).catch(() => {});
+}
+boot();

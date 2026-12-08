@@ -62,7 +62,9 @@ account, no subscription and no data leaving your server except anonymous food-d
   dark app icon.
 - 🔒 **Private by default.** Speech is transcribed locally with Whisper, and the AI runs locally through Ollama.
 - 🧩 **Works with your phone.** A Siri / Action button shortcut, a home-screen and lock-screen widget, and an
-  Apple Health sync.
+  Apple Health sync. Settings fills in the widget script and shortcut details for you.
+- 👥 **Accounts for everyone in the house.** Each person signs in with their own username and password and gets
+  their own log, goals, widget and shortcuts. Invite people with a link.
 
 ### Things you can say
 
@@ -114,13 +116,7 @@ cd Morsel
 cp .env.example .env
 ```
 
-Open `.env` and set at least `APP_TOKEN` to a long random string:
-
-```bash
-openssl rand -base64 32
-```
-
-Then start everything:
+Open `.env` and set your `TIMEZONE`, then start everything:
 
 ```bash
 docker compose up -d --build
@@ -128,7 +124,13 @@ docker compose up -d --build
 
 The first start downloads the AI model (~2 GB) and the speech model (~150 MB), so give it a few minutes. Follow
 progress with `docker compose logs -f`. When `curl http://localhost:8787/api/ping` returns `{"ok":true}`, open
-<http://localhost:8787> and paste your `APP_TOKEN`.
+<http://localhost:8787> and create your account. It asks for a **setup code**, which Morsel prints in its log:
+
+```bash
+docker compose logs morsel | grep "setup code"
+```
+
+The first account is the admin: it can invite other people from **Settings › People**.
 
 | Command | What it does |
 |---|---|
@@ -150,7 +152,8 @@ cp .env.example .env          # then edit it
 .venv/bin/python -m server
 ```
 
-On Windows, use `.venv\Scripts\pip` and `.venv\Scripts\python` instead.
+On Windows, use `.venv\Scripts\pip` and `.venv\Scripts\python` instead. The setup code for the first account
+is printed in the terminal.
 
 > [!TIP]
 > Want to look around before setting up a model? Set `LLM_BASE_URL=mock` in `.env` to run the app with a simple
@@ -162,8 +165,10 @@ All settings live in `.env`. See [`.env.example`](.env.example) for the full lis
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP_TOKEN` | *(required)* | Shared secret for the app, widget and shortcuts. At least 20 characters. |
 | `TIMEZONE` | the server's | Your timezone, e.g. `America/New_York`, so "today" ends at your midnight. |
+| `REGISTRATION` | `invite` | Who can make an account: `invite` (with an invite link from an admin), `open` (anyone who can reach the server) or `closed`. |
+| `PUBLIC_URL` | *(the page's address)* | The address people use, e.g. `https://morsel.example.com`. Used in invite links and the widget setup. |
+| `APP_TOKEN` | *(empty)* | Only for upgrades from before accounts: it signs in as the first admin and works as the setup code. At least 20 characters. |
 | `LLM_MODEL` | `qwen2.5:3b` | The model to use. `qwen2.5:7b` is more accurate if you have a GPU. |
 | `USDA_API_KEY` | `DEMO_KEY` | Free key from [fdc.nal.usda.gov](https://fdc.nal.usda.gov/api-key-signup). `DEMO_KEY` allows only a few dozen lookups an hour. |
 | `WHISPER_MODEL` | `base.en` | Speech model: `base.en` (fast), `small.en` (more accurate) or `off`. |
@@ -190,14 +195,14 @@ an `https://` address, such as [Cloudflare Tunnel](https://developers.cloudflare
 on `127.0.0.1:8787`, so only the proxy on the same machine can reach it.
 
 **iPhone / iPad:** open your Morsel address in **Safari**, tap **Share › Add to Home Screen**, then open it and
-paste your `APP_TOKEN`.
+sign in.
 
 **Android:** open your Morsel address in **Chrome** and choose **Install app** from the ⋮ menu.
 
 > [!IMPORTANT]
-> If your Morsel address is reachable from the internet, `APP_TOKEN` is the only thing protecting your data. Use
-> a generated token of at least 20 characters and don't reuse it anywhere else. The server refuses to start
-> with a shorter one.
+> If your Morsel address is reachable from the internet, anyone can see its sign-in page. Use a strong password,
+> and keep `REGISTRATION=invite` (the default) unless you really want strangers to be able to sign up. Repeated
+> wrong passwords are slowed down, and the first account can only be made with the setup code from the log.
 
 To change the app icon, pick **Forest** or **Dark** in **Settings › App icon**, then remove Morsel from your home
 screen and add it again. Your data is stored on the server, so nothing is lost.
@@ -233,6 +238,32 @@ A few Cloudflare features can get in the way:
 
 </details>
 
+## Accounts
+
+Everyone gets their own food log, water, weight, goals, remembered foods, widget and shortcuts. Nobody can see
+anyone else's data, admins included.
+
+- **Invite someone:** **Settings › People › Create invite link**, then send the link. It works once, for 7 days.
+- **Reset someone's password:** **Settings › People**, tap **⋯** next to their name.
+- **Forgot the admin password:** run this on the server, then sign in with the new password:
+
+  ```bash
+  docker compose exec morsel python -m server.users reset-password <username>   # Docker
+  python -m server.users reset-password <username>                              # without Docker
+  ```
+
+  `python -m server.users list` shows every account.
+
+<details>
+<summary><b>Upgrading from a version without accounts</b></summary>
+
+Your data is kept. Open Morsel and create your account: use your old `APP_TOKEN` as the setup code, and
+everything you logged before becomes yours. Your existing widget and shortcuts keep working, because
+`APP_TOKEN` still signs in as the first admin. When you've moved them to tokens from **Settings › Widget &
+shortcuts**, remove `APP_TOKEN` from `.env`.
+
+</details>
+
 ## Integrations
 
 ### Voice
@@ -243,11 +274,14 @@ are answered right away. Turn spoken replies off in **Settings**.
 
 ### Siri and the Action button (iOS Shortcuts)
 
+Shortcuts sign in with a token of your own. In Morsel, open **Settings › Widget & shortcuts › Siri, Action button &
+Health** and tap **Create shortcut token**. It shows the URL and header to copy into each step.
+
 Create a shortcut named **Log Food** in the Shortcuts app:
 
 1. **Dictate Text** (Stop Listening: *After Pause*)
 2. **Get Contents of URL**: `POST https://morsel.example.com/api/message`, header
-   `Authorization: Bearer <APP_TOKEN>`, JSON body `text` = *Dictated Text*, `commit` = **true**
+   `Authorization: Bearer <your token>`, JSON body `text` = *Dictated Text*, `commit` = **true**
 3. **Get Dictionary Value**: `reply` from *Contents of URL*
 4. **Show Notification** (or **Speak Text**) with the value
 
@@ -259,11 +293,13 @@ confirm card; fix anything later in the app.
 A [Scriptable](https://scriptable.app) widget shows calories left, macros, water and your weight trend on the home
 screen and lock screen.
 
-1. Install Scriptable and create a new script from [`widget/morsel-widget.js`](widget/morsel-widget.js).
-2. Set `SERVER` and `TOKEN` at the top, and run it once to check.
-3. Add a Scriptable widget (small, medium or lock screen) and choose your script.
+1. In Morsel, open **Settings › Widget & shortcuts › iPhone widget** and tap **Create widget script**. You get
+   [`widget/morsel-widget.js`](widget/morsel-widget.js) with your address and a new token already filled in.
+2. Copy it, then in Scriptable tap **+**, paste it and name it **Morsel**.
+3. Add a Scriptable widget (small, medium or lock screen) and choose the script.
 
-Tapping it runs the **Log Food** shortcut. Set `TAP = "open"` to open the app instead.
+Tapping it runs your **Log Food** shortcut, or opens Morsel if you chose that. Each person makes their own
+script, so everyone's widget shows their own day.
 
 ### Apple Health (weight and steps)
 
@@ -272,13 +308,15 @@ Native-only data like smart-scale weight and steps can be sent with a daily Shor
 
 1. **Find Health Samples**: *Weight*, latest first, limit 1 → **Get Details**: *Value*
 2. **Find Health Samples**: *Steps* where Start Date is today → **Calculate Statistics**: *Sum*
-3. **Get Contents of URL**: `POST /api/health` with JSON `weight` and `steps` (and `weight_unit` = `lb` or `kg`
-   if Health uses a different unit from the app)
+3. **Get Contents of URL**: `POST /api/health` with your token's `Authorization` header and JSON `weight` and
+   `steps` (and `weight_unit` = `lb` or `kg` if Health uses a different unit from the app)
 
 ## API
 
-Every endpoint except `/api/ping` needs `Authorization: Bearer <APP_TOKEN>`. Interactive docs are served at
-`/api/docs`.
+Send `Authorization: Bearer <token>` with a token from **Settings › Widget & shortcuts**. The token decides whose
+data you get. The web app uses a sign-in cookie instead; requests that change something with the cookie must also
+send `X-Requested-With: morsel`. Everything except `/api/ping` and `/api/auth/*` needs one or the other.
+Interactive docs are served at `/api/docs`.
 
 | Endpoint | Purpose |
 |---|---|
@@ -295,11 +333,16 @@ Every endpoint except `/api/ping` needs `Authorization: Bearer <APP_TOKEN>`. Int
 | `GET` / `PUT /api/settings` | Goals (calories, macros, water, weight), units and app icon |
 | `GET /api/search?q=` | Search both food databases |
 | `POST /api/transcribe` | Speech to text |
+| `GET /api/auth/status` · `POST /api/auth/login` · `/logout` · `/register` · `/setup` | Sign in, sign out, sign up with an invite, first-run setup |
+| `GET /api/account` · `POST /api/account/password` | Your account and tokens; change your password |
+| `POST` / `DELETE /api/account/tokens` | Make or revoke a token |
+| `/api/admin/users` · `/api/admin/invites` | Admins: people, invites, password resets, removing an account |
 
 ## Data and backups
 
-Everything is stored in one SQLite file: `data/morsel.db` when run directly, or in the `morsel_morsel-data`
-volume with Docker. To back up the Docker volume:
+Everything, every account included, is stored in one SQLite file: `data/morsel.db` when run directly, or in the
+`morsel_morsel-data` volume with Docker. Passwords are stored as scrypt hashes, and tokens and sessions as
+SHA-256 hashes. To back up the Docker volume:
 
 ```bash
 docker run --rm -v morsel_morsel-data:/data -v "$PWD":/backup alpine \
@@ -332,6 +375,13 @@ restart; that's iOS behaviour.
 </details>
 
 <details>
+<summary><b>Can my family use the same server?</b></summary>
+
+Yes. Send each person an invite link from **Settings › People**. Everyone has their own log, goals, widget and
+shortcuts, and the AI model and food cache are shared, so it costs no more to run.
+</details>
+
+<details>
 <summary><b>Do I need a Mac or an Apple developer account?</b></summary>
 
 No. Morsel is a web app, and the iPhone extras use the free Shortcuts and Scriptable apps.
@@ -343,6 +393,9 @@ Issues and pull requests are welcome. For larger changes, please open an issue f
 
 To work on Morsel locally without a model, run the server with `LLM_BASE_URL=mock`. The web app is plain HTML,
 CSS and JavaScript in [`web/`](web) with no build step: edit and reload.
+
+Run the tests with `pip install pytest` and then `python -m pytest`. They use a throwaway database and need no
+model.
 
 ## License
 

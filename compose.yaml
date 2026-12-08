@@ -1,5 +1,6 @@
-# Morsel + Ollama on one machine.  Setup: copy .env.example to .env, set APP_TOKEN, then
+# Morsel + Ollama on one machine.  Setup: copy .env.example to .env, set TIMEZONE, then
 #   docker compose up -d --build
+# Open Morsel and create the first account with the setup code from: docker compose logs morsel
 # The first start downloads the AI model (~2 GB) and the speech model (~150 MB).
 
 services:

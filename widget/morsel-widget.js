@@ -1,9 +1,11 @@
 // Morsel home-screen widget for Scriptable (https://scriptable.app).
-// Paste this into a new Scriptable script, fill in the three settings below, then add a
-// Scriptable widget to your home screen (small, medium, or lock screen) and pick this script.
+// Easiest: in Morsel, open Settings › Widget & shortcuts › iPhone widget. It gives you this script with the
+// settings below already filled in. To fill them in by hand, make a token in the same place.
+// Paste the script into a new Scriptable script, then add a Scriptable widget to your home screen
+// (small, medium, or lock screen) and pick this script.
 
 const SERVER = "https://morsel.yourdomain.com"; // your Morsel address, no trailing slash
-const TOKEN = "paste-your-APP_TOKEN-here";
+const TOKEN = "paste-a-token-from-Morsel-Settings"; // decides whose food log the widget shows
 const TAP = "log"; // "log" = run the "Log Food" Siri shortcut when tapped, "open" = open the Morsel web app
 const SHORTCUT_NAME = "Log Food";
 // Only if Cloudflare Access protects the hostname: your service token's headers.
@@ -41,7 +43,7 @@ async function fetchSummary() {
     // Usually Cloudflare answering with a challenge or login page instead of passing the request on.
     throw new Error(`got a web page, not data (HTTP ${status}). Check Cloudflare Bot Fight Mode / Access.`);
   }
-  if (status === 401) throw new Error("wrong token: check TOKEN in the widget script");
+  if (status === 401) throw new Error(data.detail || "wrong token: make a new widget script in Morsel's Settings");
   if (status !== 200) throw new Error(data.detail || "HTTP " + status);
   return data;
 }

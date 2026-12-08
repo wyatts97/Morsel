@@ -23,8 +23,19 @@ _load_env()
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8787"))
 
-# Shared secret the phone sends as "Authorization: Bearer <token>". Empty = no auth (local testing only).
+# Optional. The shared secret from before accounts: it still works as a token for the first admin account
+# (so an existing widget or shortcut keeps working) and as the setup code for creating that account.
 APP_TOKEN = os.getenv("APP_TOKEN", "")
+
+# Who can create an account once the first (admin) account exists:
+#   invite = only people with an invite link from an admin (default), open = anyone, closed = nobody.
+REGISTRATION = os.getenv("REGISTRATION", "invite").strip().lower()
+if REGISTRATION not in ("invite", "open", "closed"):
+    REGISTRATION = "invite"
+
+# The address people use to reach Morsel, e.g. https://morsel.example.com. Used in invite links and the
+# widget setup in Settings. Empty = whatever address the page was opened at.
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 
 DB_PATH = Path(os.getenv("DB_PATH", str(ROOT / "data" / "morsel.db")))
 
@@ -43,7 +54,7 @@ USDA_API_KEY = os.getenv("USDA_API_KEY", "DEMO_KEY")
 # IANA timezone name used to decide what "today" is, e.g. America/Chicago. Empty = server's local time.
 TIMEZONE = os.getenv("TIMEZONE", "")
 
-# Lets the server run with no token or a short one. Only for local testing, never behind a tunnel.
+# Lets the server run with a short APP_TOKEN. Only for local testing, never behind a tunnel.
 ALLOW_INSECURE = os.getenv("ALLOW_INSECURE", "") == "1"
 
 # Speech-to-text for the web app's mic (faster-whisper, runs on this machine).

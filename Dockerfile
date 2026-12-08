@@ -17,6 +17,8 @@ RUN pip install -r requirements.txt
 
 COPY server ./server
 COPY web ./web
+# Settings hands out the widget script, filled in for you.
+COPY widget ./widget
 
 # Run as an unprivileged user. Named volumes mounted on these folders inherit the ownership.
 RUN useradd --create-home --uid 1000 morsel \
