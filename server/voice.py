@@ -6,6 +6,7 @@ so the first voice message isn't slow.
 import io
 import logging
 import threading
+import time
 
 from . import config
 
@@ -98,11 +99,19 @@ def _decode(data: bytes):
 
 def transcribe(data: bytes) -> str:
     model = _load()
+    started = time.perf_counter()
     audio = _decode(data)
     if audio.size < 16000 * 0.3:  # under 0.3 s: nothing to hear
         return ""
+    text = _transcribe(model, audio)
+    log.info("Transcribed %.1f s of audio in %.1f s", audio.size / 16000, time.perf_counter() - started)
+    return text
+
+
+def _transcribe(model, audio) -> str:
     global _vad_ok
-    opts = dict(language="en", beam_size=5, initial_prompt=FOOD_PROMPT, condition_on_previous_text=False)
+    opts = dict(language="en", beam_size=config.WHISPER_BEAM_SIZE, initial_prompt=FOOD_PROMPT,
+                condition_on_previous_text=False, without_timestamps=True)
     if _vad_ok:
         try:
             segments, _ = model.transcribe(audio, vad_filter=True, **opts)

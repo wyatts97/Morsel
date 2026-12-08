@@ -122,13 +122,13 @@ async def off_search(client: httpx.AsyncClient, query: str) -> list[dict]:
         return cached
     fields = "code,product_name,brands,nutriments"
     try:
-        r = await client.get(OFF_SEARCH_URL, headers={"User-Agent": USER_AGENT}, timeout=20,
+        r = await client.get(OFF_SEARCH_URL, headers={"User-Agent": USER_AGENT}, timeout=8,
                              params={"q": query, "page_size": 15, "fields": fields})
         r.raise_for_status()
         products = r.json().get("hits", [])
     except (httpx.HTTPError, ValueError) as e:
         log.info("Open Food Facts search service failed (%s); trying the legacy endpoint", e)
-        r = await client.get(OFF_URL, headers={"User-Agent": USER_AGENT}, timeout=25, params={
+        r = await client.get(OFF_URL, headers={"User-Agent": USER_AGENT}, timeout=10, params={
             "search_terms": query, "search_simple": 1, "action": "process", "json": 1, "page_size": 15,
             "fields": fields,
         })
@@ -169,17 +169,50 @@ async def _safe(coro, label: str) -> list[dict]:
         return []
 
 
+# An item that is only a calorie number, with no food to look up ("log 240 calories").
+CALORIE_ONLY = {"calory", "calorie", "kcal", "cal", "quick", "add", "extra", "unknown", "misc"}
+
+
+def manual_item(item: dict, kcal: float) -> dict:
+    """Log the user's own calorie number. Stored as 1 kcal per gram, so the amount field *is* the calories."""
+    per100 = {k: 0.0 for k in NUTRIENTS}
+    per100["kcal"] = 100.0
+    return {
+        "name": item.get("name") or "Calories",
+        "quantity": item.get("quantity") or f"{kcal:g} kcal",
+        "grams": round(kcal, 1),
+        "source": "manual",
+        "source_id": None,
+        "matched_name": "Calories you entered",
+        "per100": per100,
+        "nutrients": db.scale(per100, kcal),
+        "estimated": False,
+        "warn": False,
+        "candidates": [],
+    }
+
+
 async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
     """Turn one parsed item into a draft row with per-100 g nutrition and alternative matches."""
-    query = (item.get("search") or item.get("name") or "").strip()
+    query = (item.get("search") or "").strip()
     brand = (item.get("brand") or "").strip()
+    user_kcal = _num(item.get("kcal"))
+
+    # A bare calorie amount: log exactly that number, no lookup.
+    if user_kcal and set(_tokens(f"{query} {item.get('name') or ''}")) <= CALORIE_ONLY:
+        return manual_item(item, user_kcal)
+
+    query = query or (item.get("name") or "").strip()
     scoring_query = f"{brand} {query}".strip()
     cands: list[dict] = []
 
     if item.get("branded"):
-        cands = await _safe(off_search(client, scoring_query), "Open Food Facts")
-        if not cands:
-            cands = await _safe(usda_search(client, scoring_query, ["Branded"]), "USDA branded")
+        # Ask both branded sources at once instead of waiting on one before trying the other.
+        off, usda_branded = await asyncio.gather(
+            _safe(off_search(client, scoring_query), "Open Food Facts"),
+            _safe(usda_search(client, scoring_query, ["Branded"]), "USDA branded"),
+        )
+        cands = off or usda_branded
     if not cands:
         cands = await _safe(usda_search(client, query, GENERIC_TYPES), "USDA")
     if not cands:
@@ -203,6 +236,14 @@ async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
         warn = not per100.get("kcal")
         estimated = True
 
+    # The user said how many calories it was: keep the matched food for its protein/carbs/fat,
+    # and set the amount so the calories come out at their number.
+    if user_kcal:
+        if not per100.get("kcal"):
+            return manual_item(item, user_kcal)
+        grams = max(1.0, min(user_kcal * 100 / per100["kcal"], 5000.0))
+        warn = False
+
     return {
         "name": item.get("name") or query,
         "quantity": item.get("quantity"),
@@ -219,7 +260,7 @@ async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
 
 
 async def resolve_items(items: list[dict]) -> list[dict]:
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with httpx.AsyncClient(timeout=12) as client:
         return list(await asyncio.gather(*(resolve_item(client, it) for it in items)))
 
 

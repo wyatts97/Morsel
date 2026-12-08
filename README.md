@@ -35,6 +35,8 @@ Things you can say:
 |---|---|
 | "2 eggs and a slice of sourdough with butter for breakfast" | logs 3 items to breakfast |
 | "yesterday I had a chipotle burrito bowl" | logs it to yesterday |
+| "log 240 calories for lunch" | logs exactly 240 kcal, no lookup |
+| "protein bar, 210 calories" | looks up the food, but uses your calorie number |
 | "weighed 182.4 this morning" | logs your weight |
 | "same lunch as yesterday" | copies yesterday's lunch |
 | "how much protein do I have left?" | answers from your data |
@@ -90,7 +92,9 @@ downloaded again.
 
 ### Without Docker
 
-You need Python 3.11+ and [Ollama](https://ollama.com) (`ollama pull qwen2.5:3b`). Then, in this folder:
+You need Python 3.11+ and [Ollama](https://ollama.com) (`ollama pull qwen2.5:3b`). Set the environment variable
+`OLLAMA_KEEP_ALIVE=-1` for Ollama so it keeps the model loaded; otherwise it unloads after 5 idle minutes and the
+next message waits while it reloads. Then, in this folder:
 
 | | Linux | Windows (PowerShell) |
 |---|---|---|

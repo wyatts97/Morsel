@@ -10,7 +10,9 @@ const micBtn = $('#mic');
 
 const MEALS = ['breakfast', 'lunch', 'dinner', 'snack'];
 const MEAL_LABEL = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner', snack: 'Snacks' };
-const SOURCE_LABEL = { usda: 'USDA', off: 'Open Food Facts', estimate: 'AI estimate' };
+const SOURCE_LABEL = { usda: 'USDA', off: 'Open Food Facts', estimate: 'AI estimate', manual: 'Your number' };
+// Calories you gave yourself are stored at 1 kcal per gram, so their amount field is in kcal.
+const unitOf = (it) => (it.source === 'manual' ? 'kcal' : 'g');
 
 const state = { tab: 'today', day: null, today: null, data: null, settings: null, draft: null, weights: null, busy: false };
 
@@ -139,7 +141,7 @@ function renderToday() {
     meals += `<section class="card meal" style="padding:4px 0">
       <div class="meal-head"><span>${MEAL_LABEL[m]}</span><span class="num">${fmt(kcal)} kcal</span></div>
       ${items.map((e) => `<button class="entry" data-entry="${e.id}">
-          <span class="en"><div>${esc(e.name)}</div><small>${e.quantity ? esc(e.quantity) + ' · ' : ''}${fmt(e.grams)} g${e.source === 'estimate' ? ' · estimate' : ''}</small></span>
+          <span class="en"><div>${esc(e.name)}</div><small>${e.source === 'manual' ? 'quick add' : `${e.quantity ? esc(e.quantity) + ' · ' : ''}${fmt(e.grams)} g`}${e.source === 'estimate' ? ' · estimate' : ''}</small></span>
           <span class="ek">${fmt(e.nutrients.kcal)}</span></button>`).join('')}
     </section>`;
   }
@@ -274,7 +276,7 @@ function renderDraft() {
       </div>
       ${picker}
       <div class="drow">
-        <label class="grams"><input type="number" inputmode="decimal" min="1" step="1" data-grams="${i}" value="${Math.round(it.grams)}"> g</label>
+        <label class="grams"><input type="number" inputmode="decimal" min="1" step="1" data-grams="${i}" value="${Math.round(it.grams)}"> ${unitOf(it)}</label>
         <span class="dn" data-dn="${i}">${nutLine(n)}</span>
       </div>
     </div>`;
@@ -330,7 +332,7 @@ sheetBody.addEventListener('click', async (e) => {
   const commit = e.target.closest('[data-commit]');
   if (commit && state.draft) {
     const dr = state.draft;
-    if (dr.items.some((it) => !(it.grams > 0))) return toast('Every item needs an amount in grams.', true);
+    if (dr.items.some((it) => !(it.grams > 0))) return toast('Every item needs an amount.', true);
     commit.disabled = true;
     try {
       const r = await api('/api/entries', { method: 'POST', body: {
@@ -359,7 +361,7 @@ function openEntrySheet(id) {
     <h3>${esc(e.name)}</h3>
     <div class="sub">${esc(e.matched_name || '')}${e.source ? ' · ' + (SOURCE_LABEL[e.source] || esc(e.source)) : ''}</div>
     <div class="grid2">
-      <div class="field"><label>Amount (g)</label><input type="number" inputmode="decimal" min="1" id="eg" value="${Math.round(e.grams)}"></div>
+      <div class="field"><label>${e.source === 'manual' ? 'Calories' : 'Amount (g)'}</label><input type="number" inputmode="decimal" min="1" id="eg" value="${Math.round(e.grams)}"></div>
       <div class="field"><label>Meal</label><select id="em">${MEALS.map((m) => `<option value="${m}" ${m === e.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
     </div>
     <div class="dtotal"><span class="muted">Nutrition</span><span id="en">${nutLine(n)}</span></div>
@@ -369,7 +371,7 @@ function openEntrySheet(id) {
   });
   $('#esave').addEventListener('click', async () => {
     const grams = parseFloat($('#eg').value);
-    if (!(grams > 0)) return toast('Enter an amount in grams.', true);
+    if (!(grams > 0)) return toast('Enter an amount.', true);
     try {
       await api(`/api/entries/${id}`, { method: 'PATCH', body: { grams, meal: $('#em').value } });
       closeSheet();

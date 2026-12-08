@@ -1,7 +1,9 @@
 """Morsel API + static web app."""
+import asyncio
 import logging
 import mimetypes
 import secrets
+import time
 from datetime import date, timedelta
 from typing import Literal, Optional
 
@@ -37,6 +39,12 @@ if not config.APP_TOKEN:
 app = FastAPI(title="Morsel", docs_url="/api/docs", openapi_url="/api/openapi.json")
 db.init()
 voice.preload()
+
+
+@app.on_event("startup")
+async def warm_up_ai():
+    # Loads the AI model and caches its instructions now, rather than on your first message.
+    asyncio.get_running_loop().create_task(llm.warm_up(db.get_settings()["weight_unit"]))
 
 
 @app.middleware("http")
@@ -191,10 +199,12 @@ def question_context(today: str) -> dict:
 async def message(body: MessageIn):
     now = timeutil.now()
     s = db.get_settings()
+    started = time.perf_counter()
     try:
         p = await llm.parse(body.text, now, s["weight_unit"])
     except llm.LLMError as e:
         raise HTTPException(502, f"AI unavailable: {e}")
+    log.info("Understood message in %.1f s (%s)", time.perf_counter() - started, p["intent"])
 
     base_day = body.day or now.date()
     day = (base_day + timedelta(days=p["day_offset"])).isoformat()
@@ -214,7 +224,9 @@ async def message(body: MessageIn):
         return {**result, "reply": f"Logged weight: {db.from_kg(db.to_kg(w['value'], w['unit']), unit)} {unit}.{trend}"}
 
     if p["intent"] == "log_food":
+        started = time.perf_counter()
         items = await foods.resolve_items(p["items"])
+        log.info("Looked up %d food(s) in %.1f s", len(items), time.perf_counter() - started)
         if body.commit:
             logged = db.add_entries(day, meal, items)
             return {**result, "logged": logged, "reply": describe_logged(meal, logged) + left_today_line(day)}

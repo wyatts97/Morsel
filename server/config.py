@@ -51,4 +51,6 @@ ALLOW_INSECURE = os.getenv("ALLOW_INSECURE", "") == "1"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base.en")
 WHISPER_MODEL = "" if WHISPER_MODEL.lower() in ("", "off", "none") else WHISPER_MODEL
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")  # auto, cpu or cuda
+# 1 = fastest (greedy). 5 is slightly more accurate but takes about twice as long on a CPU.
+WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "1")))
 MAX_AUDIO_MB = float(os.getenv("MAX_AUDIO_MB", "15"))
