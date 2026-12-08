@@ -8,15 +8,17 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Morsel">
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="icon" href="/icon-192.png">
-  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon__ICON_SUFFIX__.png">
+  <link rel="icon" href="/icon-192.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" href="/icon-dark-192.png" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="/manifest.webmanifest?icon=__ICON__">
   <link rel="stylesheet" href="/style.css?v=__V__">
   <title>Morsel</title>
 </head>
 <body>
   <main id="view" aria-live="polite"></main>
 
+  <div id="dock">
   <div id="recents" class="recents" aria-label="Log again" hidden></div>
 
   <form id="composer" autocomplete="off">
@@ -43,6 +45,7 @@
       <span>Settings</span>
     </button>
   </nav>
+  </div>
 
   <div id="sheet" class="sheet" hidden>
     <div class="sheet-backdrop" data-close></div>

@@ -845,6 +845,22 @@ function renderSettings() {
           <option value="kg" ${s.weight_unit === 'kg' ? 'selected' : ''}>Kilograms (kg)</option></select></div>
         <button class="btn primary" style="width:100%">Save goals</button>
       </section></form>
+      <h2>App icon</h2>
+      <section class="card">
+        <div class="iconpick" role="radiogroup" aria-label="App icon">
+          ${[['light', 'Forest', '/icon-192.png'], ['dark', 'Dark', '/icon-dark-192.png']].map(([v, label, src]) => `
+            <label class="ipick"><input type="radio" name="appicon" value="${v}" ${(s.app_icon || 'light') === v ? 'checked' : ''}>
+              <img src="${src}" alt="" width="64" height="64">${label}</label>`).join('')}
+        </div>
+        <p class="steps-intro">Your phone keeps the icon it was installed with. To switch it:</p>
+        <ol class="steps">
+          <li><b>iPhone:</b> press and hold Morsel on your home screen, then Remove App › Delete from Home Screen.</li>
+          <li>Open your Morsel address in Safari and pull down to reload, so it picks up the new icon.</li>
+          <li>Tap Share › Add to Home Screen › Add.</li>
+          <li>Open Morsel. If it asks for your app token, paste it again. Your food and weight history lives on your server, so nothing is lost.</li>
+        </ol>
+        <p class="steps-intro"><b>Android:</b> uninstall Morsel, open it in Chrome, then choose Install app from the ⋮ menu.</p>
+      </section>
       <h2>Server</h2>
       <section class="card muted" style="font-size:14px">
         AI model: <b style="color:var(--text)">${esc(s._server.model)}</b><br>
@@ -864,6 +880,13 @@ function renderSettings() {
     toast('Token saved.');
     loadSettings();
   });
+  view.querySelectorAll('input[name=appicon]').forEach((r) => r.addEventListener('change', async () => {
+    try {
+      state.settings = await api('/api/settings', { method: 'PUT', body: { app_icon: r.value } });
+      setIconLinks(r.value);
+      toast(`App icon set to ${r.value === 'dark' ? 'Dark' : 'Forest'}. Reinstall Morsel to see it on your home screen.`);
+    } catch (err) { toast(err.message, true); renderSettings(); }
+  }));
   const f = $('#sform');
   if (f) f.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -876,6 +899,14 @@ function renderSettings() {
       state.data = null;
     } catch (err) { toast(err.message, true); }
   });
+}
+
+// Point this page's home-screen icon links at the chosen icon now, so Add to Home Screen picks it up even
+// before a reload (the server also writes them into the page from the saved setting).
+function setIconLinks(icon) {
+  const dark = icon === 'dark';
+  $('link[rel=apple-touch-icon]').href = dark ? '/apple-touch-icon-dark.png' : '/apple-touch-icon.png';
+  $('link[rel=manifest]').href = `/manifest.webmanifest?icon=${dark ? 'dark' : 'light'}`;
 }
 
 function openTokenSheet() {
@@ -1058,6 +1089,16 @@ function fitScreen() {
 }
 fitScreen();
 window.addEventListener('resize', fitScreen);
+
+// The dock (recent foods, message box, tab bar) floats over the page. Pad the page by the height it covers,
+// so the last meal or message can always scroll clear of it, even as the message box grows.
+const dock = $('#dock');
+function fitDock() {
+  document.documentElement.style.setProperty('--dock-h', `${document.body.clientHeight - dock.offsetTop}px`);
+}
+fitDock();
+new ResizeObserver(fitDock).observe(dock);
+window.addEventListener('resize', fitDock);
 window.addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

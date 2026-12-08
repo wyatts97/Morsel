@@ -17,6 +17,7 @@ DEFAULT_SETTINGS = {
     "fat_goal": 70,
     "weight_unit": "lb",
     "weight_goal": None,
+    "app_icon": "light",  # the home-screen icon: "light" (forest green) or "dark"
 }
 
 SCHEMA = """

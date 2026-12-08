@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from typing import Awaitable, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -136,6 +136,7 @@ class SettingsIn(BaseModel):
     fat_goal: Optional[float] = Field(None, ge=0, lt=2000)
     weight_unit: Optional[Literal["lb", "kg"]] = None
     weight_goal: Optional[float] = Field(None, ge=0, lt=1500)
+    app_icon: Optional[Literal["light", "dark"]] = None
 
 
 # ---------- helpers ----------
@@ -566,8 +567,20 @@ def asset_version() -> str:
 def index():
     # The page links to /style.css?v=<hash> and /app.js?v=<hash>, so after an update the phone always loads
     # the matching files instead of an old copy it kept (iOS home-screen apps hold on to CSS stubbornly).
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
+    icon = db.get_settings().get("app_icon", "light")
+    html = ((WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
+            .replace("__ICON_SUFFIX__", "-dark" if icon == "dark" else "").replace("__ICON__", icon))
     return HTMLResponse(html)
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def manifest():
+    # Android and desktop installs take their icon from here, so it follows the App icon setting too.
+    data = json.loads((WEB_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
+    if db.get_settings().get("app_icon") == "dark":
+        for icon in data.get("icons", []):
+            icon["src"] = icon["src"].replace("/icon-", "/icon-dark-")
+    return Response(json.dumps(data), media_type="application/manifest+json")
 
 
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
