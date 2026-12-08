@@ -22,6 +22,14 @@ const state = { tab: 'today', day: null, today: null, data: null, settings: null
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmt = (n) => Math.round(n ?? 0).toLocaleString();
 const fmt1 = (n) => (Math.round((n ?? 0) * 10) / 10).toLocaleString(undefined, { maximumFractionDigits: 1 });
+// Water is stored in ml and shown in fl oz or ml, as set in Settings.
+const FL_OZ = 29.5735;
+const waterUnit = () => state.data?.water?.unit || state.settings?.water_unit || 'oz';
+function fmtWater(ml, unit = waterUnit(), withUnit = true) {
+  if (unit === 'oz') return `${fmt(ml / FL_OZ)}${withUnit ? ' oz' : ''}`;
+  return `${fmt(ml)}${withUnit ? ' ml' : ''}`;
+}
+const WATER_STEPS = { oz: [8, 16, 24].map((n) => n * FL_OZ), ml: [250, 500, 750] };
 const scale = (per100, g) => {
   const o = {};
   for (const k of ['kcal', 'protein', 'carbs', 'fat']) o[k] = ((per100 && per100[k]) || 0) * g / 100;
@@ -207,6 +215,20 @@ function renderToday() {
       </div></div>`;
   }
 
+  const wt = d.water || { total_ml: 0, goal_ml: 1893, unit: 'oz', entries: [] };
+  const wPct = Math.min(100, (wt.total_ml / (wt.goal_ml || 1)) * 100);
+  const water = `<section class="card water" aria-label="Water">
+      <div class="water-head">
+        <span class="water-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5s-6 6.6-6 11a6 6 0 0 0 12 0c0-4.4-6-11-6-11Z"/></svg>Water</span>
+        <span class="num"><b>${fmtWater(wt.total_ml, wt.unit, false)}</b> / ${fmtWater(wt.goal_ml, wt.unit)}${wt.total_ml >= wt.goal_ml ? ' <span class="water-done">✓</span>' : ''}</span>
+      </div>
+      <div class="bar"><i style="width:${wPct}%;background:var(--water)"></i></div>
+      <div class="water-actions">
+        <button type="button" class="water-minus" data-water-undo ${wt.entries.length ? '' : 'disabled'} aria-label="Remove the last water you logged">−</button>
+        ${WATER_STEPS[wt.unit === 'ml' ? 'ml' : 'oz'].map((ml) => `<button type="button" data-water-add="${ml}">+${fmtWater(ml, wt.unit)}</button>`).join('')}
+      </div>
+    </section>`;
+
   const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
   view.innerHTML = `
     <div class="daynav">
@@ -229,6 +251,7 @@ function renderToday() {
       </div>
     </section>
     <div class="chips">${chips.join('')}</div>
+    ${water}
     ${meals}
     <section id="chat" class="chat" aria-live="polite">${chatHtml()}</section>`;
   if (atBottom && chat.msgs.length) view.scrollTop = view.scrollHeight;
@@ -251,7 +274,39 @@ view.addEventListener('click', (e) => {
   if (act) return chatAction(act.dataset.act, act.closest('[data-msg]').dataset.msg);
   const wd = e.target.closest('[data-wdel]');
   if (wd) return deleteWeight(wd.dataset.wdel);
+  const wa = e.target.closest('[data-water-add]');
+  if (wa) return addWater(+wa.dataset.waterAdd, wa);
+  if (e.target.closest('[data-water-undo]')) {
+    const last = state.data?.water?.entries?.at(-1);
+    if (last) return removeWater(last.id, true);
+  }
 });
+
+// ---------- water ----------
+function setWater(r) {
+  if (state.data && r.total_ml != null) {
+    state.data.water = { total_ml: r.total_ml, goal_ml: r.goal_ml, unit: r.unit, entries: r.entries };
+    if (state.tab === 'today') renderToday();
+  }
+}
+async function addWater(ml, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const body = { ml };
+    if (state.day && state.day !== state.today) body.day = state.day;
+    const r = await api('/api/water', { method: 'POST', body });
+    setWater(r);
+    toast(`Added ${fmtWater(ml, r.unit)} of water.`, false, { label: 'Undo', run: () => removeWater(r.logged.id) });
+  } catch (err) { toast(err.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
+async function removeWater(id, announce = false) {
+  try {
+    const r = await api(`/api/water/${id}`, { method: 'DELETE' });
+    setWater(r);
+    if (announce) toast('Removed the last water you logged.');
+  } catch (err) { toast(err.message, true); }
+}
 
 // ---------- chat ----------
 // Today's conversation sits under your meals: what you said, Morsel's progress while it works, and its
@@ -385,7 +440,12 @@ async function send(text, opts = {}) {
     const body = { text, commit: false, recent_ids: recentIds() };
     if (state.day && state.day !== state.today) body.day = state.day;
     const r = await streamMessage(body, (ev) => updateMsg(th, { ...ev, since: Date.now() }));
-    if (r.draft) {
+    if (r.water && !r.draft) {
+      showWaterReceipt(r.water, th);
+      if (opts.voice) speak(r.reply);
+      loadDay(state.day);
+    } else if (r.draft) {
+      if (r.water) showWaterReceipt(r.water);
       updateMsg(th, { kind: 'draft', draft: r.draft, voice: !!opts.voice });
       if (opts.voice) speak(r.reply + ' Tap log it to save.');
     } else {
@@ -455,10 +515,24 @@ function showReceipt(r, m = null) {
   loadRecents();
 }
 
+function showWaterReceipt(w, m = null) {
+  const fields = {
+    kind: 'receipt', draft: null, entries: [], water: [w.id], undoUntil: Date.now() + UNDO_MS,
+    text: `Logged ${fmtWater(w.ml, w.unit)} of water${w.day !== state.today ? ` (${dayLabel(w.day).toLowerCase()})` : ''} · ${fmtWater(w.total_ml, w.unit, false)} of ${fmtWater(w.goal_ml, w.unit)}`,
+  };
+  if (m) updateMsg(m, fields); else addMsg({ who: 'bot', ...fields });
+  setTimeout(() => renderChat(), UNDO_MS + 100);
+}
+
 async function undoReceipt(m) {
   try {
-    await Promise.all(m.entries.map((id) => request(`/api/entries/${id}`, { method: 'DELETE' }).catch(() => {})));
-    updateMsg(m, { kind: 'text', undone: true, text: 'Undone. ' + m.text.replace(/^Logged/, 'Removed') });
+    await Promise.all([
+      ...(m.entries || []).map((id) => request(`/api/entries/${id}`, { method: 'DELETE' }).catch(() => {})),
+      ...(m.water || []).map((id) => request(`/api/water/${id}`, { method: 'DELETE' }).catch(() => {})),
+    ]);
+    // Water receipts end with a running total that is stale once undone.
+    const text = m.water?.length ? m.text.replace(/ · [^·]* of [^·]*$/, '') : m.text;
+    updateMsg(m, { kind: 'text', undone: true, text: 'Undone. ' + text.replace(/^Logged/, 'Removed') });
     loadDay(state.day);
     loadRecents();
   } catch (e) { toast(e.message, true); }
@@ -843,6 +917,12 @@ function renderSettings() {
         <div class="field"><label for="weight_unit">Weight unit</label><select id="weight_unit">
           <option value="lb" ${s.weight_unit === 'lb' ? 'selected' : ''}>Pounds (lb)</option>
           <option value="kg" ${s.weight_unit === 'kg' ? 'selected' : ''}>Kilograms (kg)</option></select></div>
+        <div class="grid2">
+          ${field('water_goal', 'Water goal', Math.round(s.water_unit === 'ml' ? s.water_goal : s.water_goal / FL_OZ), 'step="1" min="1"')}
+          <div class="field"><label for="water_unit">Water unit</label><select id="water_unit">
+            <option value="oz" ${s.water_unit !== 'ml' ? 'selected' : ''}>Fluid ounces (oz)</option>
+            <option value="ml" ${s.water_unit === 'ml' ? 'selected' : ''}>Millilitres (ml)</option></select></div>
+        </div>
         <button class="btn primary" style="width:100%">Save goals</button>
       </section></form>
       <h2>App icon</h2>
@@ -887,11 +967,19 @@ function renderSettings() {
       toast(`App icon set to ${r.value === 'dark' ? 'Dark' : 'Forest'}. Reinstall Morsel to see it on your home screen.`);
     } catch (err) { toast(err.message, true); renderSettings(); }
   }));
+  // Switching the water unit converts the goal shown, so 64 oz becomes 1893 ml rather than 64 ml.
+  const wu = $('#water_unit');
+  if (wu) wu.addEventListener('change', () => {
+    const g = parseFloat($('#water_goal').value);
+    if (Number.isFinite(g)) $('#water_goal').value = Math.round(wu.value === 'ml' ? g * FL_OZ : g / FL_OZ);
+  });
   const f = $('#sform');
   if (f) f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const num = (id) => { const v = parseFloat($('#' + id).value); return Number.isFinite(v) ? v : null; };
-    const body = { weight_unit: $('#weight_unit').value, weight_goal: num('weight_goal') };
+    const body = { weight_unit: $('#weight_unit').value, weight_goal: num('weight_goal'), water_unit: $('#water_unit').value };
+    const wg = num('water_goal');
+    if (wg > 0) body.water_goal = Math.round(body.water_unit === 'ml' ? wg : wg * FL_OZ);
     for (const k of ['kcal_goal', 'protein_goal', 'carbs_goal', 'fat_goal']) { const v = num(k); if (v != null) body[k] = v; }
     try {
       state.settings = await api('/api/settings', { method: 'PUT', body });

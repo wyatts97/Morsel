@@ -18,6 +18,8 @@ DEFAULT_SETTINGS = {
     "weight_unit": "lb",
     "weight_goal": None,
     "app_icon": "light",  # the home-screen icon: "light" (forest green) or "dark"
+    "water_goal": 1893,   # ml a day (64 fl oz)
+    "water_unit": "oz",   # how water is shown: "oz" or "ml"
 }
 
 SCHEMA = """
@@ -47,6 +49,13 @@ CREATE TABLE IF NOT EXISTS activity (
   active_kcal REAL,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS water (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  ml REAL NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_water_day ON water(day);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS food_prefs (
   key TEXT PRIMARY KEY,
@@ -251,6 +260,55 @@ def weight_change(series: list[dict], days: int = 7) -> float | None:
     if not earlier:
         return None
     return last["kg"] - earlier[-1]["kg"]
+
+
+# ---------- water (stored in ml) ----------
+
+FL_OZ = 29.5735
+
+
+def add_water(day: str, ml: float) -> dict:
+    with conn() as c:
+        cur = c.execute("INSERT INTO water (day, ml) VALUES (?,?)", (day, float(ml)))
+        row = c.execute("SELECT * FROM water WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def water_for(day: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute("SELECT * FROM water WHERE day=? ORDER BY id", (day,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def water_total(day: str) -> float:
+    with conn() as c:
+        row = c.execute("SELECT COALESCE(SUM(ml), 0) AS ml FROM water WHERE day=?", (day,)).fetchone()
+    return round(row["ml"], 1)
+
+
+def get_water(water_id: int) -> dict | None:
+    with conn() as c:
+        row = c.execute("SELECT * FROM water WHERE id=?", (water_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_water(water_id: int) -> bool:
+    with conn() as c:
+        return c.execute("DELETE FROM water WHERE id=?", (water_id,)).rowcount > 0
+
+
+def daily_water(start: str, end: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute("SELECT day, SUM(ml) AS ml FROM water WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day",
+                         (start, end)).fetchall()
+    return [{"day": r["day"], "ml": round(r["ml"], 1)} for r in rows]
+
+
+def water_amount(ml: float, unit: str) -> str:
+    """'16 oz' or '500 ml', for replies."""
+    if unit == "oz":
+        return f"{ml / FL_OZ:,.0f} oz"
+    return f"{ml:,.0f} ml"
 
 
 # ---------- settings ----------

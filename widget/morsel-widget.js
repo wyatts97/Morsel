@@ -24,6 +24,7 @@ const COLORS = {
   protein: new Color("#74c3ff"),
   carbs: new Color("#ffd166"),
   fat: new Color("#ff9bb8"),
+  water: new Color("#5fd0e6"),
 };
 const CACHE_FILE = "morsel-widget-cache.json";
 const family = config.widgetFamily || "medium";
@@ -155,6 +156,13 @@ function weightLine(w) {
   return s;
 }
 
+// "32 / 64 oz" (or ml), or null for a server too old to report water.
+function waterLine(wt) {
+  if (!wt) return null;
+  const conv = (ml) => fmt(wt.unit === "ml" ? ml : ml / 29.5735);
+  return `${conv(wt.ml)} / ${conv(wt.goal_ml)} ${wt.unit === "ml" ? "ml" : "oz"} water`;
+}
+
 function build(data, stale, error) {
   const k = data.kcal;
   const over = k.left < 0;
@@ -174,8 +182,8 @@ function build(data, stale, error) {
     t1.font = Font.boldSystemFont(15);
     const t2 = w.addText(`P ${fmt(data.protein.eaten)}  C ${fmt(data.carbs.eaten)}  F ${fmt(data.fat.eaten)}`);
     t2.font = Font.mediumSystemFont(12);
-    const wl = weightLine(data.weight);
-    if (wl) { const t3 = w.addText(wl); t3.font = Font.systemFont(12); t3.textOpacity = 0.8; }
+    const third = [waterLine(data.water), weightLine(data.weight)].filter(Boolean).join("  ·  ");
+    if (third) { const t3 = w.addText(third); t3.font = Font.systemFont(12); t3.textOpacity = 0.8; t3.lineLimit = 1; t3.minimumScaleFactor = 0.8; }
     return w;
   }
 
@@ -191,6 +199,13 @@ function build(data, stale, error) {
     p.font = Font.mediumSystemFont(11);
     p.textColor = COLORS.protein;
     p.centerAlignText();
+    const wtl = waterLine(data.water);
+    if (wtl) {
+      const wt = w.addText(wtl);
+      wt.font = Font.mediumSystemFont(11);
+      wt.textColor = COLORS.water;
+      wt.centerAlignText();
+    }
   } else {
     w.setPadding(14, 16, 14, 16);
     const row = w.addStack();
@@ -206,9 +221,16 @@ function build(data, stale, error) {
     macroRow(right, "Carbs", data.carbs, COLORS.carbs);
     right.addSpacer(7);
     macroRow(right, "Fat", data.fat, COLORS.fat);
+    const wtl = waterLine(data.water);
+    if (wtl) {
+      right.addSpacer(7);
+      const t = right.addText(wtl);
+      t.font = Font.mediumSystemFont(12);
+      t.textColor = COLORS.water;
+    }
     const wl = weightLine(data.weight);
     if (wl) {
-      right.addSpacer(9);
+      right.addSpacer(5);
       const t = right.addText("⚖︎ " + wl);
       t.font = Font.mediumSystemFont(12);
       t.textColor = COLORS.text;

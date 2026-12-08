@@ -120,6 +120,14 @@ class WeightIn(BaseModel):
     day: Optional[date] = None
 
 
+class WaterIn(BaseModel):
+    """Give ml, or an amount with a unit (16 oz, 2 glasses, 1 bottle)."""
+    ml: Optional[float] = Field(None, gt=0, le=10000)
+    amount: Optional[float] = Field(None, gt=0, le=10000)
+    unit: Optional[Literal["ml", "l", "oz", "cup", "glass", "bottle"]] = None
+    day: Optional[date] = None
+
+
 class HealthIn(BaseModel):
     """What an iOS Shortcuts automation sends from Apple Health."""
     day: Optional[date] = None
@@ -137,12 +145,28 @@ class SettingsIn(BaseModel):
     weight_unit: Optional[Literal["lb", "kg"]] = None
     weight_goal: Optional[float] = Field(None, ge=0, lt=1500)
     app_icon: Optional[Literal["light", "dark"]] = None
+    water_goal: Optional[float] = Field(None, gt=0, lt=20000)  # ml
+    water_unit: Optional[Literal["oz", "ml"]] = None
 
 
 # ---------- helpers ----------
 
 def goals(s: dict) -> dict:
     return {"kcal": s["kcal_goal"], "protein": s["protein_goal"], "carbs": s["carbs_goal"], "fat": s["fat_goal"]}
+
+
+def water_payload(day: str, s: dict) -> dict:
+    entries = db.water_for(day)
+    return {"total_ml": round(sum(w["ml"] for w in entries), 1), "goal_ml": s["water_goal"], "unit": s["water_unit"],
+            "entries": entries}
+
+
+def water_line(day: str, s: dict) -> str:
+    """' 48 of 64 oz today.' after logging water."""
+    total, unit = db.water_total(day), s["water_unit"]
+    when = "today" if day == timeutil.today().isoformat() else "that day"
+    done = " Goal reached!" if total >= s["water_goal"] else ""
+    return f" {db.water_amount(total, unit).split()[0]} of {db.water_amount(s['water_goal'], unit)} {when}.{done}"
 
 
 def day_payload(day: str) -> dict:
@@ -158,6 +182,7 @@ def day_payload(day: str) -> dict:
         "weight": db.from_kg(kg, s["weight_unit"]) if kg else None,
         "weight_unit": s["weight_unit"],
         "activity": db.activity_on(day),
+        "water": water_payload(day, s),
     }
 
 
@@ -204,6 +229,10 @@ def question_context(today: str) -> dict:
         "recent_weights": [{"day": w["day"], "weight": db.from_kg(w["kg"], unit)} for w in series[-20:]],
         "weight_change_7d": db.from_kg(change, unit) if change is not None else None,
         "activity_today": db.activity_on(today),
+        "water_unit": s["water_unit"],
+        "water_today_ml": db.water_total(today),
+        "water_goal_ml": s["water_goal"],
+        "water_last_14_days_ml": db.daily_water(start, today),
     }
 
 
@@ -252,6 +281,15 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
             trend = f" {'Up' if c > 0 else 'Down'} {abs(c):.1f} {unit} from a week ago." if abs(c) >= 0.1 else " Same as a week ago."
         return {**result, "reply": f"Logged weight: {db.from_kg(db.to_kg(w['value'], w['unit']), unit)} {unit}.{trend}"}
 
+    if p.get("water_ml"):
+        # Water is logged straight away, even next to food that still waits on a confirm card.
+        w = db.add_water(day, p["water_ml"])
+        result["water"] = {**w, "total_ml": db.water_total(day), "goal_ml": s["water_goal"], "unit": s["water_unit"]}
+        water_reply = f"Logged {db.water_amount(w['ml'], s['water_unit'])} of water." + water_line(day, s)
+        if p["intent"] == "log_water":
+            return {**result, "reply": water_reply}
+        result["water_reply"] = water_reply
+
     if p["intent"] == "log_food":
         await emit("lookup", foods=[i["name"] for i in p["items"]])
         started = time.perf_counter()
@@ -259,7 +297,10 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
         log.info("Looked up %d food(s) in %.1f s", len(items), time.perf_counter() - started)
         if body.commit:
             logged = db.add_entries(day, meal, items)
-            return {**result, "logged": logged, "reply": describe_logged(meal, logged) + left_today_line(day)}
+            reply = describe_logged(meal, logged) + left_today_line(day)
+            if result.get("water_reply"):
+                reply += " " + result.pop("water_reply")
+            return {**result, "logged": logged, "reply": reply}
         return {**result, "draft": {"day": day, "meal": meal, "items": items}, "reply": draft_reply(items)}
 
     if p["intent"] == "repeat_meal":
@@ -297,7 +338,8 @@ async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
             raise HTTPException(502, f"AI unavailable: {e}")
         return {**result, "reply": reply}
 
-    return {**result, "reply": "I can log food (\"two eggs and toast\"), your weight (\"weighed 182 today\"), "
+    return {**result, "reply": "I can log food (\"two eggs and toast\"), water (\"16 oz of water\"), "
+                               "your weight (\"weighed 182 today\"), "
                                "repeat a meal (\"same lunch as yesterday\"), fix what you just logged "
                                "(\"make that 3 eggs\") or answer questions about your day."}
 
@@ -463,6 +505,26 @@ def get_weights(days: int = Query(120, ge=7, le=3650)):
     }
 
 
+@app.post("/api/water", dependencies=[Depends(auth)])
+def add_water(body: WaterIn):
+    s = db.get_settings()
+    day = (body.day or timeutil.today()).isoformat()
+    ml = body.ml or (body.amount or 1) * llm.WATER_ML[body.unit or "glass"]
+    if not 0 < ml <= 10000:
+        raise HTTPException(422, "Water amount must be between 0 and 10 litres")
+    w = db.add_water(day, ml)
+    return {"logged": w, "reply": f"Logged {db.water_amount(ml, s['water_unit'])} of water." + water_line(day, s),
+            **water_payload(day, s)}
+
+
+@app.delete("/api/water/{water_id}", dependencies=[Depends(auth)])
+def delete_water(water_id: int):
+    w = db.get_water(water_id)
+    if not w or not db.delete_water(water_id):
+        raise HTTPException(404, "Water entry not found")
+    return {"ok": True, **water_payload(w["day"], db.get_settings())}
+
+
 @app.post("/api/health", dependencies=[Depends(auth)])
 def health_sync(body: HealthIn):
     day = (body.day or timeutil.today()).isoformat()
@@ -496,6 +558,7 @@ def summary():
         "fat": {"eaten": round(t["fat"]), "goal": round(s["fat_goal"])},
         "entries": len(entries),
         "steps": act.get("steps"),
+        "water": {"ml": round(db.water_total(today)), "goal_ml": round(s["water_goal"]), "unit": s["water_unit"]},
         "weight": {
             "unit": unit,
             "latest": db.from_kg(series[-1]["kg"], unit) if series else None,

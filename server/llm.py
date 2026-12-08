@@ -1,7 +1,7 @@
 """The small AI. It does two jobs:
 
-1. parse(): turn a message into structured JSON (what was eaten and roughly how many grams, a weigh-in,
-   a "same as yesterday", or a question).
+1. parse(): turn a message into structured JSON (what was eaten and roughly how many grams, water drunk,
+   a weigh-in, a "same as yesterday", or a question).
 2. answer(): answer a question in a sentence or two, given your logged data.
 
 It talks to any OpenAI-compatible /chat/completions endpoint (Ollama by default).
@@ -18,7 +18,9 @@ from . import config
 log = logging.getLogger("morsel.llm")
 
 MEALS = ("breakfast", "lunch", "dinner", "snack")
-INTENTS = ("log_food", "log_weight", "repeat_meal", "edit", "question", "other")
+INTENTS = ("log_food", "log_water", "log_weight", "repeat_meal", "edit", "question", "other")
+# Millilitres per unit of water. A glass is taken as 8 fl oz and a bottle as a standard 500 ml one.
+WATER_ML = {"ml": 1.0, "l": 1000.0, "oz": 29.5735, "cup": 236.6, "glass": 236.6, "bottle": 500.0, "gallon": 3785.4}
 
 
 class LLMError(Exception):
@@ -27,13 +29,13 @@ class LLMError(Exception):
 
 # The system prompt and examples never change between requests, so Ollama keeps them in its prompt cache and
 # only has to read the new message each time. Anything that varies (like the time) goes in the last message.
-SYSTEM = """You turn messages sent to a personal food and weight tracker into JSON. Reply with compact JSON only.
+SYSTEM = """You turn messages sent to a personal food, water and weight tracker into JSON. Reply with compact JSON only.
 Each message starts with the user's local time in brackets, and sometimes with what they just logged in
 parentheses: (just logged: name, quantity, grams; ...).
 
 Schema:
 {{
-  "intent": "log_food" | "log_weight" | "repeat_meal" | "edit" | "question" | "other",
+  "intent": "log_food" | "log_water" | "log_weight" | "repeat_meal" | "edit" | "question" | "other",
   "day_offset": 0,                 // 0 = today, -1 = yesterday, etc.
   "meal": "breakfast" | "lunch" | "dinner" | "snack" | null,
   "items": [                       // only for log_food
@@ -48,6 +50,7 @@ Schema:
       "kcal": null                 // total calories, ONLY if the user says the number themselves
     }}
   ],
+  "water": {{"amount": 1, "unit": "oz" | "ml" | "l" | "cup" | "glass" | "bottle"}} | null,  // plain water drunk
   "weight": {{"value": 0, "unit": "lb" | "kg"}} | null,     // only for log_weight
   "repeat": {{"from_day_offset": -1, "meal": "lunch" | null}} | null,  // only for repeat_meal
   "edit": {{                       // only for edit: a change to what was just logged
@@ -66,6 +69,9 @@ Rules:
 - Estimate grams from typical portions when no amount is given (1 large egg = 50 g, 1 slice bread = 35 g,
   1 cup cooked rice = 160 g, 1 tbsp butter = 14 g, 1 can soda = 355 g, a banana = 118 g).
 - Set meal only if the user says it or it is obvious; otherwise null.
+- Plain water (tap, bottled, sparkling) is not a food: put it in "water", never in items. A message about
+  only water is log_water; food plus water is log_food with both "items" and "water". With no amount, use
+  1 glass. Drinks other than water (coffee, juice, soda, tea) are food items.
 - If the user says how many calories something had, put that number in "kcal". If they give only a calorie
   amount and no food ("log 240 calories"), use one item named "Calories" with search "" and that kcal.
 - If no unit is given for a weigh-in, use "{unit}".
@@ -119,6 +125,13 @@ FEWSHOT = [
         "intent": "log_food", "day_offset": 0, "meal": None, "items": [
             {"name": "Coffee with milk", "search": "coffee brewed with milk", "branded": False, "brand": None,
              "quantity": "1 cup", "grams": 250, "estimate": {"kcal": 16, "protein": 1, "carbs": 1, "fat": 1}},
+        ]}),
+    ("drank a 24 oz bottle of water", {
+        "intent": "log_water", "day_offset": 0, "meal": None, "water": {"amount": 24, "unit": "oz"}}),
+    ("turkey sandwich and a glass of water for lunch", {
+        "intent": "log_food", "day_offset": 0, "meal": "lunch", "water": {"amount": 1, "unit": "glass"}, "items": [
+            {"name": "Turkey sandwich", "search": "sandwich turkey", "branded": False, "brand": None,
+             "quantity": "1", "grams": 200, "estimate": {"kcal": 220, "protein": 14, "carbs": 24, "fat": 7}},
         ]}),
     ("weighed in at 182.4 this morning", {
         "intent": "log_weight", "day_offset": 0, "meal": None, "weight": {"value": 182.4, "unit": "lb"}}),
@@ -190,8 +203,17 @@ def normalize(data: dict, default_unit: str) -> dict:
             "estimate": {k: _num(est.get(k), 0) for k in ("kcal", "protein", "carbs", "fat")},
             "kcal": kcal if (kcal := _num(it.get("kcal"))) and 0 < kcal <= 10000 else None,
         })
+    water_ml = _water_ml(data.get("water"))
+    # A small model sometimes lists plain water as a food anyway: count it as water instead.
+    for it in [i for i in items if _PLAIN_WATER.match(i["name"].lower()) or _PLAIN_WATER.match(i["search"].lower())]:
+        items.remove(it)
+        water_ml = (water_ml or 0) + it["grams"]
     if intent == "log_food" and not items:
+        intent = "log_water" if water_ml else "other"
+    if intent == "log_water" and not water_ml:
         intent = "other"
+    if intent not in ("log_food", "log_water"):
+        water_ml = None
 
     weight = None
     w = data.get("weight")
@@ -228,10 +250,25 @@ def normalize(data: dict, default_unit: str) -> dict:
         "day_offset": max(-30, min(0, int(_num(data.get("day_offset"), 0)))),
         "meal": meal,
         "items": items,
+        "water_ml": water_ml,
         "weight": weight,
         "repeat": repeat,
         "edit": edit,
     }
+
+
+_PLAIN_WATER = re.compile(r"^(?:an? )?(?:(?:glass|bottle|cup)s? of )?(?:plain |tap |bottled |sparkling |still |"
+                          r"mineral |filtered |cold |ice |iced |fresh )*water$")
+
+
+def _water_ml(w) -> float | None:
+    if not isinstance(w, dict):
+        return None
+    amount = _num(w.get("amount"), 1)
+    unit = str(w.get("unit") or "glass").lower().rstrip("s").replace("fl oz", "oz").replace("ounce", "oz")
+    unit = {"liter": "l", "litre": "l", "milliliter": "ml", "millilitre": "ml", "glasse": "glass"}.get(unit, unit)
+    ml = (amount or 0) * WATER_ML.get(unit, WATER_ML["glass"])
+    return round(ml, 1) if 0 < ml <= 10000 else None
 
 
 def _compact(obj) -> str:
@@ -281,9 +318,46 @@ _CAL_FILLER = {"log", "add", "record", "track", "enter", "put", "down", "quick",
                "breakfast", "lunch", "dinner", "snack", "snacks", "about", "around", "roughly", "approximately"}
 
 
+_WATER_UNIT = (r"(fl\.? ?oz|oz|ounces?|ml|millilit(?:er|re)s?|l|lit(?:er|re)s?|cups?|glass(?:es)?|bottles?|"
+               r"gallons?)")
+_WATER_NUM = r"(\d{1,5}(?:\.\d+)?|an?|one|two|three|four|five|six|seven|eight|nine|ten|half(?: an?)?|a couple(?: of)?)"
+_WORD_AMOUNTS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                 "eight": 8, "nine": 9, "ten": 10, "half": 0.5, "half a": 0.5, "half an": 0.5,
+                 "a couple": 2, "a couple of": 2}
+# Words allowed in a water-only message. Anything else ("water and a bagel") goes to the model.
+_WATER_FILLER = {"log", "add", "record", "track", "drank", "drink", "drinking", "had", "have", "just", "i", "i've",
+                 "ive", "another", "more", "of", "water", "please", "today", "yesterday", "this", "morning",
+                 "afternoon", "evening", "tonight", "big", "large", "small", "full", "tall", "me", "my", "for",
+                 "the", "some", "plain", "tap", "bottled", "sparkling", "cold", "ice", "iced", "filtered", "fl",
+                 "fluid", "with", "lunch", "dinner", "breakfast", "bottle", "bottles", "glass", "glasses", "cup",
+                 "cups", "jug", "mug", "tumbler", "can"}
+
+
+def quick_water(t: str) -> dict | None:
+    """'drank 16 oz of water', '2 glasses of water', 'a bottle of water': water only, no model needed."""
+    if "water" not in t:
+        return None
+    m = re.search(rf"\b{_WATER_NUM}?\s*{_WATER_UNIT}\b", t)
+    if m and (m.group(1) or m.group(2)):
+        amount = _num(m.group(1)) if m.group(1) and m.group(1)[0].isdigit() else _WORD_AMOUNTS.get(m.group(1) or "a", 1)
+        unit = m.group(2)
+        rest = t[:m.start()] + " " + t[m.end():]
+    else:
+        amount, unit, rest = 1, "glass", t
+    words = re.findall(r"[a-z']+|\d+(?:\.\d+)?", rest)
+    if any(w not in _WATER_FILLER and w not in _WORD_AMOUNTS for w in words):
+        return None
+    return {"intent": "log_water", "day_offset": -1 if "yesterday" in words else 0, "meal": None,
+            "water": {"amount": amount, "unit": unit}}
+
+
 def quick_parse(text: str) -> dict | None:
-    """'log 240 calories', '300 kcal for lunch': log the number as-is, no model and no database lookup."""
+    """'log 240 calories', '300 kcal for lunch': log the number as-is, no model and no database lookup.
+    Water-only messages ('drank 16 oz of water') are handled here too."""
     t = re.sub(r"(\d),(\d{3})\b", r"\1\2", text.lower().strip())  # "1,200" -> "1200"
+    water = quick_water(t.rstrip(".!"))
+    if water:
+        return water
     m = re.search(rf"\b(\d{{1,5}}(?:\.\d+)?)\s*{_CAL}\b", t)
     if not m:
         return None

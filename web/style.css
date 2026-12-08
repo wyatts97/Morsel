@@ -11,6 +11,7 @@
   --protein: #74c3ff;
   --carbs: #ffd166;
   --fat: #ff9bb8;
+  --water: #5fd0e6;
   --warn: #ffb547;
   --radius: 22px;
   /* The home-indicator strip. Capped at 34px (its size on every Face ID iPhone) in case iOS reports more. */
@@ -34,7 +35,7 @@
   :root {
     --bg: #f3f5f1; --card: #ffffff; --card-2: #eef1ec; --line: #dfe4dc;
     --text: #141814; --dim: #687169; --accent: #5aa31d; --accent-ink: #ffffff;
-    --protein: #1f8ad6; --carbs: #c99100; --fat: #d9467a; --over: #e0552b; --warn: #c27a00;
+    --protein: #1f8ad6; --carbs: #c99100; --fat: #d9467a; --water: #0f9bb8; --over: #e0552b; --warn: #c27a00;
     --glass: rgba(255, 255, 255, .58); --glass-strong: rgba(255, 255, 255, .88); --glass-head: rgba(243, 245, 241, .72);
     --glass-edge: rgba(0, 0, 0, .08); --glass-hi: rgba(255, 255, 255, .9);
     --glass-shadow: 0 10px 30px rgba(20, 30, 20, .16);
@@ -134,6 +135,22 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
   padding: 6px 12px; font-size: 13px; color: var(--dim);
 }
 .chip b { color: var(--text); font-weight: 600; }
+
+/* water */
+.water { margin-top: 12px; padding: 14px 16px; }
+.water-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 14px; color: var(--dim); }
+.water-head b { color: var(--text); font-size: 17px; }
+.water-title { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-weight: 600; font-size: 15px; }
+.water-title svg { width: 18px; height: 18px; fill: var(--water); }
+.water-done { color: var(--water); font-weight: 700; }
+.water-actions { display: flex; gap: 8px; margin-top: 12px; }
+.water-actions button {
+  flex: 1; height: 40px; border-radius: 20px; border: 0.5px solid var(--edge); background: var(--card-2);
+  font-size: 14px; font-weight: 600; color: var(--text);
+}
+.water-actions button:active { background: var(--pill); }
+.water-actions .water-minus { flex: none; width: 44px; font-size: 20px; color: var(--dim); }
+.water-actions button:disabled { opacity: .4; }
 
 /* meals */
 .meal { margin-top: 12px; padding: 4px 0; overflow: hidden; }

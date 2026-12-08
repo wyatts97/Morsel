@@ -5,7 +5,7 @@
 <h1 align="center">Morsel</h1>
 
 <p align="center">
-  <b>A self-hosted food and weight tracker you just talk to.</b><br>
+  <b>A self-hosted food, water and weight tracker you just talk to.</b><br>
   Say what you ate. Morsel works out the foods and portions, looks up real nutrition data and logs it.
 </p>
 
@@ -55,6 +55,8 @@ account, no subscription and no data leaving your server except anonymous food-d
 - 🧠 **Learns your foods.** When you correct a match, Morsel remembers it for next time.
 - ⚡ **One-tap re-logging.** Your recent foods sit above the message box. Tap one to log it again.
 - ↩️ **Undo and swipe to delete.** Every log has an Undo button, and you can swipe an entry away.
+- 💧 **Water tracking.** Say "16 oz of water" or tap +8 / +16 / +24 oz, and watch a daily water goal fill up,
+  in fl oz or ml.
 - ⚖️ **Weight tracking.** Log weigh-ins by voice, see a 7-day trend line, and sync from Apple Health.
 - 📱 **Installable app.** A home-screen web app (PWA) that opens instantly, with a frosted-glass design, plus a choice of light or
   dark app icon.
@@ -70,6 +72,8 @@ account, no subscription and no data leaving your server except anonymous food-d
 | "yesterday I had a chipotle burrito bowl" | Logs it to yesterday |
 | "log 240 calories for lunch" | Logs exactly 240 kcal, with no lookup |
 | "protein bar, 210 calories" | Looks up the food but uses your calorie number |
+| "drank a 24 oz bottle of water" / "2 glasses of water" | Logs water toward your daily goal |
+| "turkey sandwich and a glass of water" | Logs the sandwich and the water |
 | "weighed 182.4 this morning" | Logs your weight |
 | "same lunch as yesterday" | Copies yesterday's lunch |
 | "make that 3 eggs" / "move it to dinner" / "remove the butter" | Fixes what you just logged |
@@ -252,8 +256,8 @@ confirm card; fix anything later in the app.
 
 ### Home-screen widget
 
-A [Scriptable](https://scriptable.app) widget shows calories left, macros and today's total on the home screen
-and lock screen.
+A [Scriptable](https://scriptable.app) widget shows calories left, macros, water and your weight trend on the home
+screen and lock screen.
 
 1. Install Scriptable and create a new script from [`widget/morsel-widget.js`](widget/morsel-widget.js).
 2. Set `SERVER` and `TOKEN` at the top, and run it once to check.
@@ -285,9 +289,10 @@ Every endpoint except `/api/ping` needs `Authorization: Bearer <APP_TOKEN>`. Int
 | `GET /api/day?date=YYYY-MM-DD` | A day's entries and totals |
 | `GET /api/recent` | Recently logged foods |
 | `GET /api/summary` | Compact data for widgets |
+| `POST /api/water` · `DELETE /api/water/{id}` | Log water (`ml`, or `amount` + `unit`: oz, ml, l, cup, glass, bottle) or remove it |
 | `POST /api/weight` · `GET /api/weights` | Weigh-ins |
 | `POST /api/health` | Health sync (weight and steps) |
-| `GET` / `PUT /api/settings` | Goals, units and app icon |
+| `GET` / `PUT /api/settings` | Goals (calories, macros, water, weight), units and app icon |
 | `GET /api/search?q=` | Search both food databases |
 | `POST /api/transcribe` | Speech to text |
 
