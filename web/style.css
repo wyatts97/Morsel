@@ -13,7 +13,7 @@
   --fat: #ff9bb8;
   --warn: #ffb547;
   --radius: 18px;
-  --tabs-h: 56px;
+  --tabs-h: 60px;
   /* The home-indicator strip. Capped at 34px (its size on every Face ID iPhone) in case iOS reports more. */
   --safe-b: min(env(safe-area-inset-bottom, 0px), 34px);
   color-scheme: dark;
@@ -192,6 +192,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 #tabs button {
   flex: 1; border: 0; background: none; color: var(--dim);
   display: grid; justify-items: center; align-content: center; gap: 3px; font-size: 11.5px; font-weight: 500;
+  padding: 9px 0 0; /* sit a little below the bar's top line */
 }
 #tabs button svg { width: 27px; height: 27px; }
 #tabs button.active { color: var(--accent); }

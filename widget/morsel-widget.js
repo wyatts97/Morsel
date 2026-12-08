@@ -29,22 +29,44 @@ const CACHE_FILE = "morsel-widget-cache.json";
 const family = config.widgetFamily || "medium";
 const lockScreen = family.startsWith("accessory");
 
+async function fetchSummary() {
+  const req = new Request(SERVER + "/api/summary?t=" + Date.now()); // never a cached copy
+  req.headers = { ...EXTRA_HEADERS, Authorization: "Bearer " + TOKEN, "Cache-Control": "no-cache" };
+  req.timeoutInterval = 15;
+  const body = await req.loadString();
+  const status = req.response.statusCode;
+  let data;
+  try { data = JSON.parse(body); } catch (_) {
+    // Usually Cloudflare answering with a challenge or login page instead of passing the request on.
+    throw new Error(`got a web page, not data (HTTP ${status}). Check Cloudflare Bot Fight Mode / Access.`);
+  }
+  if (status === 401) throw new Error("wrong token: check TOKEN in the widget script");
+  if (status !== 200) throw new Error(data.detail || "HTTP " + status);
+  return data;
+}
+
 async function loadSummary() {
   const fm = FileManager.local();
   const cachePath = fm.joinPath(fm.documentsDirectory(), CACHE_FILE);
   try {
-    const req = new Request(SERVER + "/api/summary");
-    req.headers = { ...EXTRA_HEADERS, Authorization: "Bearer " + TOKEN };
-    req.timeoutInterval = 15;
-    const data = await req.loadJSON();
-    if (req.response.statusCode !== 200) throw new Error(data.detail || "HTTP " + req.response.statusCode);
+    const data = await fetchSummary();
+    data._fetched = Date.now();
     fm.writeString(cachePath, JSON.stringify(data));
     return { data, stale: false };
   } catch (e) {
-    // Offline or server asleep: show the last good data, dimmed.
+    console.error("Morsel widget: " + e.message);
+    // Offline or server asleep: show the last good data, with the reason it couldn't update.
     if (fm.fileExists(cachePath)) return { data: JSON.parse(fm.readString(cachePath)), stale: true, error: e };
     throw e;
   }
+}
+
+function timeOf(ms) {
+  if (!ms) return "earlier";
+  const df = new DateFormatter();
+  df.useShortTimeStyle();
+  df.useNoDateStyle();
+  return df.string(new Date(ms));
 }
 
 function ringImage(pct, size, lineWidth, color, label, sublabel, mono) {
@@ -133,7 +155,7 @@ function weightLine(w) {
   return s;
 }
 
-function build(data, stale) {
+function build(data, stale, error) {
   const k = data.kcal;
   const over = k.left < 0;
   const pct = k.eaten / (k.goal || 1);
@@ -193,13 +215,15 @@ function build(data, stale) {
     }
   }
 
-  if (stale) {
-    w.addSpacer(2);
-    const s = w.addText("offline · last synced data");
-    s.font = Font.systemFont(9);
-    s.textColor = COLORS.dim;
-    s.centerAlignText();
-  }
+  // Always say how fresh the numbers are; if this update failed, say why.
+  w.addSpacer(4);
+  const s = w.addText(stale
+    ? `Not updated since ${timeOf(data._fetched)}: ${error ? error.message : "offline"}`
+    : `Updated ${timeOf(data._fetched)}`);
+  s.font = Font.systemFont(9);
+  s.textColor = stale ? COLORS.over : COLORS.dim;
+  s.lineLimit = 2;
+  s.centerAlignText();
   return w;
 }
 
@@ -217,8 +241,8 @@ function errorWidget(message) {
 
 let widget;
 try {
-  const { data, stale } = await loadSummary();
-  widget = build(data, stale);
+  const { data, stale, error } = await loadSummary();
+  widget = build(data, stale, error);
 } catch (e) {
   widget = errorWidget(String(e.message || e));
 }

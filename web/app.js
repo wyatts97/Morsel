@@ -467,8 +467,13 @@ async function undoReceipt(m) {
 // The message box grows to fit its text, so you can read back a whole dictation before it's sent.
 function autosize() {
   msg.style.height = 'auto';
-  msg.style.height = msg.scrollHeight + 2 + 'px';
-  msg.style.overflowY = msg.scrollHeight + 2 > parseFloat(getComputedStyle(msg).maxHeight) ? 'auto' : 'hidden';
+  // An empty box is sized to its placeholder, so hints like "Listening…" show in full.
+  const empty = !msg.value;
+  if (empty) msg.value = msg.placeholder;
+  const h = msg.scrollHeight;
+  if (empty) msg.value = '';
+  msg.style.height = h + 2 + 'px';
+  msg.style.overflowY = h + 2 > parseFloat(getComputedStyle(msg).maxHeight) ? 'auto' : 'hidden';
 }
 function setMsg(text) {
   msg.value = text;
@@ -852,7 +857,6 @@ function renderSettings() {
       <div class="field"><label for="tok">App token</label><input id="tok" type="password" value="${esc(getToken())}" autocomplete="off"></div>
       <button class="btn" id="savetok" style="width:100%">Save token</button>
       <label class="toggle"><input type="checkbox" id="speak" ${speakEnabled() ? 'checked' : ''}> Read replies aloud after I talk</label>
-      <div class="muted" style="font-size:12px;margin-top:14px">${screenInfo()}</div>
     </section>`;
   $('#speak').addEventListener('change', (e) => localStorage.setItem('morsel.speak', e.target.checked ? '1' : '0'));
   $('#savetok').addEventListener('click', () => {
@@ -925,6 +929,7 @@ function micState(mode) {
   micBtn.classList.toggle('rec', mode === 'listening');
   msg.placeholder = mode === 'listening' ? 'Listening… tap the mic when done'
     : mode === 'transcribing' ? 'Transcribing…' : PLACEHOLDER;
+  autosize();
   msg.disabled = mode === 'listening' || mode === 'transcribing';
 }
 
@@ -1054,16 +1059,6 @@ function fitScreen() {
 fitScreen();
 window.addEventListener('resize', fitScreen);
 window.addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
-
-// Shown in Settings, to help sort out layout problems on a particular phone.
-function screenInfo() {
-  const probe = document.createElement('div');
-  probe.style.cssText = 'position:fixed;visibility:hidden;padding-bottom:env(safe-area-inset-bottom,0px)';
-  document.body.appendChild(probe);
-  const inset = parseFloat(getComputedStyle(probe).paddingBottom) || 0;
-  probe.remove();
-  return `Screen ${screen.width}×${screen.height} · window ${innerWidth}×${innerHeight} · app ${document.body.clientHeight} · bottom inset ${Math.round(inset)}`;
-}
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 document.addEventListener('visibilitychange', () => {
