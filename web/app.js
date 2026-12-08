@@ -1076,9 +1076,9 @@ function micToggle() {
 micBtn.addEventListener('click', micToggle);
 
 // ---------- start ----------
-// iOS 26 home-screen apps can get a window that stops short of the screen bottom (793 of 852 pt on an
-// iPhone 14 Pro); iOS paints the strip below it but draws no content there. That window already ends above
-// the home indicator, so the tab bar only needs whatever part of the inset still overlaps the window.
+// Fallback for iOS 26 home-screen apps that still get a short window (see the display-mode rule in style.css,
+// which normally gets the full screen back). A short window already ends above the home indicator, so the
+// dock only needs whatever part of the inset still overlaps it; with the full screen this is the whole inset.
 function fitScreen() {
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   if (!standalone || !/iPhone|iPad|iPod/.test(navigator.userAgent)) return; // the CSS default is right

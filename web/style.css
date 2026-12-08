@@ -45,6 +45,13 @@
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--text); height: 100%; overflow: hidden; }
+/* iOS 26 home-screen apps get a window that is short by the status-bar height (793 of 852 pt on an iPhone 14
+   Pro), leaving a strip at the bottom that nothing can be drawn in. iOS only does that while the page is
+   shorter than the screen, so make the page screen-height and it hands over the whole screen
+   (WebKit bug 301108). The min() keeps it from growing when there is no top inset. */
+@media (display-mode: standalone) {
+  html { height: auto; min-height: min(100lvh, calc(100% + env(safe-area-inset-top, 0px))); }
+}
 /* App shell: the page itself never scrolls, only <main> does, so iOS has nothing to rubber-band or collapse.
    <main> fills the screen and the dock floats over its bottom; content scrolls on behind the glass. */
 body {
@@ -198,7 +205,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 
 /* ---------- the dock: recent foods, the message box and the tab bar, floating over the page ---------- */
 #dock {
-  position: absolute; z-index: 10; left: 0; right: 0; bottom: max(10px, calc(var(--safe-b) - 8px));
+  position: absolute; z-index: 10; left: 0; right: 0; bottom: max(10px, calc(var(--safe-b) - 12px)); /* just above the home indicator */
   max-width: 560px; margin: 0 auto; padding: 0 12px;
   display: flex; flex-direction: column; gap: 8px;
   pointer-events: none; /* taps between the pills reach the page */
