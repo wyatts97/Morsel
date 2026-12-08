@@ -543,6 +543,7 @@ view.addEventListener('pointermove', (e) => {
     if (Math.abs(dx) < 10) return;
     swipe.active = true;
     closeSwipes(swipe.el.closest('.swipe'));
+    swipe.el.closest('.swipe').classList.add('swiping');
     swipe.el.style.transition = 'none';
     try { swipe.el.setPointerCapture(e.pointerId); } catch {}
   }
@@ -556,6 +557,7 @@ function endSwipe() {
   swipe.suppressClick = true;
   setTimeout(() => (swipe.suppressClick = false), 50);
   en.style.transition = '';
+  en.closest('.swipe').classList.remove('swiping');
   const open = swipe.base + swipe.dx < SWIPE_OPEN / 2;
   en.closest('.swipe').classList.toggle('open', open);
   en.style.transform = open ? `translateX(${SWIPE_OPEN}px)` : '';
@@ -850,6 +852,7 @@ function renderSettings() {
       <div class="field"><label for="tok">App token</label><input id="tok" type="password" value="${esc(getToken())}" autocomplete="off"></div>
       <button class="btn" id="savetok" style="width:100%">Save token</button>
       <label class="toggle"><input type="checkbox" id="speak" ${speakEnabled() ? 'checked' : ''}> Read replies aloud after I talk</label>
+      <div class="muted" style="font-size:12px;margin-top:14px">${screenInfo()}</div>
     </section>`;
   $('#speak').addEventListener('change', (e) => localStorage.setItem('morsel.speak', e.target.checked ? '1' : '0'));
   $('#savetok').addEventListener('click', () => {
@@ -1037,6 +1040,29 @@ function micToggle() {
 micBtn.addEventListener('click', micToggle);
 
 // ---------- start ----------
+// iOS 26 bug workaround: a home-screen app's full-screen frame can come out shorter than the screen, leaving
+// a blank strip under the tab bar. A standalone app always fills the whole screen, so size it to the screen.
+function fitScreen() {
+  const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  const landscape = matchMedia('(orientation: landscape)').matches;
+  const screenH = landscape ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+  const short = standalone && /iPhone|iPad|iPod/.test(navigator.userAgent) && window.innerHeight < screenH;
+  document.documentElement.style.setProperty('--app-h', short ? screenH + 'px' : '100%');
+}
+fitScreen();
+window.addEventListener('resize', fitScreen);
+window.addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
+
+// Shown in Settings, to help sort out layout problems on a particular phone.
+function screenInfo() {
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:fixed;visibility:hidden;padding-bottom:env(safe-area-inset-bottom,0px)';
+  document.body.appendChild(probe);
+  const inset = parseFloat(getComputedStyle(probe).paddingBottom) || 0;
+  probe.remove();
+  return `Screen ${screen.width}×${screen.height} · window ${innerWidth}×${innerHeight} · app ${document.body.clientHeight} · bottom inset ${Math.round(inset)}`;
+}
+
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.tab === 'today' && sheet.hidden) loadDay(state.day);
