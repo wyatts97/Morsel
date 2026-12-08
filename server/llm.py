@@ -18,7 +18,7 @@ from . import config
 log = logging.getLogger("morsel.llm")
 
 MEALS = ("breakfast", "lunch", "dinner", "snack")
-INTENTS = ("log_food", "log_weight", "repeat_meal", "question", "other")
+INTENTS = ("log_food", "log_weight", "repeat_meal", "edit", "question", "other")
 
 
 class LLMError(Exception):
@@ -28,11 +28,12 @@ class LLMError(Exception):
 # The system prompt and examples never change between requests, so Ollama keeps them in its prompt cache and
 # only has to read the new message each time. Anything that varies (like the time) goes in the last message.
 SYSTEM = """You turn messages sent to a personal food and weight tracker into JSON. Reply with compact JSON only.
-Each message starts with the user's local time in brackets.
+Each message starts with the user's local time in brackets, and sometimes with what they just logged in
+parentheses: (just logged: name, quantity, grams; ...).
 
 Schema:
 {{
-  "intent": "log_food" | "log_weight" | "repeat_meal" | "question" | "other",
+  "intent": "log_food" | "log_weight" | "repeat_meal" | "edit" | "question" | "other",
   "day_offset": 0,                 // 0 = today, -1 = yesterday, etc.
   "meal": "breakfast" | "lunch" | "dinner" | "snack" | null,
   "items": [                       // only for log_food
@@ -48,7 +49,14 @@ Schema:
     }}
   ],
   "weight": {{"value": 0, "unit": "lb" | "kg"}} | null,     // only for log_weight
-  "repeat": {{"from_day_offset": -1, "meal": "lunch" | null}} | null   // only for repeat_meal
+  "repeat": {{"from_day_offset": -1, "meal": "lunch" | null}} | null,  // only for repeat_meal
+  "edit": {{                       // only for edit: a change to what was just logged
+    "item": "name of the just-logged food it is about" | null,   // null = all of them
+    "grams": null,                 // new total grams for that item, if the amount changes
+    "quantity": null,              // the new amount in the user's words, e.g. "3"
+    "meal": null,                  // new meal, if it moves
+    "remove": false                // true to delete it
+  }} | null
 }}
 
 Rules:
@@ -63,6 +71,9 @@ Rules:
 - If no unit is given for a weigh-in, use "{unit}".
 - "same as yesterday", "my usual breakfast" and similar are repeat_meal.
 - Anything asking for information ("how much protein left", "how am I doing") is a question.
+- A correction to what was just logged is edit: "make that 3 eggs", "actually it was 200 g", "move it to lunch",
+  "remove the butter", "that was dinner". Work out new grams from the just-logged grams (2 eggs were 100 g,
+  so 3 eggs = 150 g). A message naming new food is log_food even if something was just logged.
 """
 
 FEWSHOT = [
@@ -94,6 +105,20 @@ FEWSHOT = [
         "intent": "log_food", "day_offset": 0, "meal": "dinner", "items": [
             {"name": "Calories", "search": "", "branded": False, "brand": None, "quantity": "350 kcal",
              "grams": 100, "estimate": {"kcal": 0, "protein": 0, "carbs": 0, "fat": 0}, "kcal": 350},
+        ]}),
+    ("(just logged: Scrambled eggs, 2, 100 g; Sourdough bread, 1 slice, 40 g) make that 3 eggs", {
+        "intent": "edit", "day_offset": 0, "meal": None,
+        "edit": {"item": "Scrambled eggs", "grams": 150, "quantity": "3", "meal": None, "remove": False}}),
+    ("(just logged: Chicken burrito bowl, 1 bowl, 500 g; Diet Coke, 1 can, 355 g) actually move that to dinner", {
+        "intent": "edit", "day_offset": 0, "meal": None,
+        "edit": {"item": None, "grams": None, "quantity": None, "meal": "dinner", "remove": False}}),
+    ("(just logged: Oatmeal, 1 bowl, 240 g; Brown sugar, 1 tbsp, 12 g) remove the brown sugar", {
+        "intent": "edit", "day_offset": 0, "meal": None,
+        "edit": {"item": "Brown sugar", "grams": None, "quantity": None, "meal": None, "remove": True}}),
+    ("(just logged: Oatmeal, 1 bowl, 240 g) and a coffee with milk", {
+        "intent": "log_food", "day_offset": 0, "meal": None, "items": [
+            {"name": "Coffee with milk", "search": "coffee brewed with milk", "branded": False, "brand": None,
+             "quantity": "1 cup", "grams": 250, "estimate": {"kcal": 16, "protein": 1, "carbs": 1, "fat": 1}},
         ]}),
     ("weighed in at 182.4 this morning", {
         "intent": "log_weight", "day_offset": 0, "meal": None, "weight": {"value": 182.4, "unit": "lb"}}),
@@ -175,6 +200,20 @@ def normalize(data: dict, default_unit: str) -> dict:
     if intent == "log_weight" and not weight:
         intent = "other"
 
+    edit = None
+    if intent == "edit":
+        e = data.get("edit") if isinstance(data.get("edit"), dict) else {}
+        g = _num(e.get("grams"))
+        edit = {
+            "item": str(e["item"]).strip()[:120] if e.get("item") else None,
+            "grams": max(1.0, min(g, 5000.0)) if g and g > 0 else None,
+            "quantity": str(e["quantity"]).strip()[:60] if e.get("quantity") else None,
+            "meal": e.get("meal") if e.get("meal") in MEALS else meal,
+            "remove": bool(e.get("remove")),
+        }
+        if not (edit["grams"] or edit["meal"] or edit["remove"]):
+            intent, edit = "other", None
+
     repeat = None
     rp = data.get("repeat")
     if intent == "repeat_meal":
@@ -191,6 +230,7 @@ def normalize(data: dict, default_unit: str) -> dict:
         "items": items,
         "weight": weight,
         "repeat": repeat,
+        "edit": edit,
     }
 
 
@@ -198,17 +238,25 @@ def _compact(obj) -> str:
     return json.dumps(obj, separators=(",", ":"))
 
 
-async def parse(text: str, now: datetime, default_unit: str = "lb") -> dict:
+def recent_line(recent: list[dict] | None) -> str:
+    """What was just logged, for corrections like "make that 3 eggs"."""
+    if not recent:
+        return ""
+    parts = [f"{e['name']}, {e.get('quantity') or '1'}, {e['grams']:g} g" for e in recent[:8]]
+    return "(just logged: " + "; ".join(parts) + ") "
+
+
+async def parse(text: str, now: datetime, default_unit: str = "lb", recent: list[dict] | None = None) -> dict:
     quick = quick_parse(text)
     if quick:
         return normalize(quick, default_unit)
     if config.LLM_BASE_URL == "mock":
-        return normalize(mock_parse(text, default_unit), default_unit)
+        return normalize(mock_parse(text, default_unit, recent), default_unit)
     messages = [{"role": "system", "content": SYSTEM.format(unit=default_unit)}]
     for user, assistant in FEWSHOT:
         messages.append({"role": "user", "content": f"[{EXAMPLE_TIME}] {user}"})
         messages.append({"role": "assistant", "content": _compact(assistant)})
-    messages.append({"role": "user", "content": f"[{now.strftime('%A %Y-%m-%d %H:%M')}] {text}"})
+    messages.append({"role": "user", "content": f"[{now.strftime('%A %Y-%m-%d %H:%M')}] {recent_line(recent)}{text}"})
     return normalize(_extract_json(await _chat(messages, json_mode=True)), default_unit)
 
 
@@ -272,10 +320,26 @@ async def answer(question: str, context: dict) -> str:
 _WORD_NUMS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "half": 0.5, "some": 1}
 
 
-def mock_parse(text: str, unit: str) -> dict:
+def mock_parse(text: str, unit: str, recent: list[dict] | None = None) -> dict:
     t = text.lower().strip()
     base = {"intent": "other", "day_offset": -1 if "yesterday" in t else 0, "meal": None,
             "items": [], "weight": None, "repeat": None}
+    if recent:
+        edit = {"item": None, "grams": None, "meal": None, "remove": False}
+        m = re.match(r"^(?:actually )?(?:move|put) (?:it|that|them|those) (?:to|in|into) (\w+)", t)
+        if m and m.group(1).rstrip("s") in MEALS:
+            return {**base, "intent": "edit", "edit": {**edit, "meal": m.group(1).rstrip("s")}}
+        m = re.match(r"^(?:remove|delete) (?:the )?(.+)$", t)
+        if m:
+            return {**base, "intent": "edit", "edit": {**edit, "item": m.group(1), "remove": True}}
+        m = re.match(r"^(?:actually )?make (?:that|it) (\d+(?:\.\d+)?)\s*(g|grams)?\s*(.*)$", t)
+        if m:
+            target = next((e for e in recent if m.group(3) and m.group(3)[:4] in e["name"].lower()), recent[0])
+            n = float(m.group(1))
+            old_n = _num((target.get("quantity") or "1").split()[0], 1) or 1
+            grams = n if m.group(2) else target["grams"] * n / old_n
+            return {**base, "intent": "edit", "edit": {**edit, "item": target["name"], "grams": grams,
+                                                       "quantity": None if m.group(2) else m.group(1)}}
     for m in MEALS:
         if m in t:
             base["meal"] = m

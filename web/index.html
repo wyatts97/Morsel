@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#0e110f">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -17,11 +17,13 @@
 <body>
   <main id="view" aria-live="polite"></main>
 
+  <div id="recents" class="recents" aria-label="Log again" hidden></div>
+
   <form id="composer" autocomplete="off">
     <button type="button" id="mic" class="mic" aria-label="Speak" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
     </button>
-    <input id="msg" type="text" enterkeyhint="send" placeholder="What did you eat?" aria-label="Message">
+    <textarea id="msg" rows="1" enterkeyhint="send" placeholder="What did you eat?" aria-label="Message"></textarea>
     <button type="submit" id="send" class="send" aria-label="Send">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 20 4l-4 16-4-6-8-2Z"/></svg>
     </button>

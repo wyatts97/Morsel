@@ -1,6 +1,7 @@
 'use strict';
 
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const view = $('#view');
 const sheet = $('#sheet');
 const sheetBody = $('.sheet-body', sheet);
@@ -14,7 +15,8 @@ const SOURCE_LABEL = { usda: 'USDA', off: 'Open Food Facts', estimate: 'AI estim
 // Calories you gave yourself are stored at 1 kcal per gram, so their amount field is in kcal.
 const unitOf = (it) => (it.source === 'manual' ? 'kcal' : 'g');
 
-const state = { tab: 'today', day: null, today: null, data: null, settings: null, draft: null, weights: null, busy: false };
+const state = { tab: 'today', day: null, today: null, data: null, settings: null, draft: null, draftMsg: null,
+  weights: null, busy: false, recents: [] };
 
 // ---------- utils ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -41,7 +43,8 @@ const nutLine = (n) => `<b>${fmt(n.kcal)}</b> kcal · <span class="p">${fmt(n.pr
 // ---------- API ----------
 const getToken = () => localStorage.getItem('morsel.token') || '';
 
-async function api(path, opts = {}) {
+// fetch with the token and error handling; returns the Response.
+async function request(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   let body = opts.body;
   if (body && !(body instanceof FormData) && typeof body !== 'string') {
@@ -66,28 +69,76 @@ async function api(path, opts = {}) {
     if (Array.isArray(detail)) detail = detail.map((d) => d.msg).join('; ');
     throw new Error(detail || `Error ${r.status}`);
   }
-  return r.json();
+  return r;
+}
+
+async function api(path, opts = {}) {
+  return (await request(path, opts)).json();
+}
+
+// Sends a message and reports Morsel's progress ("reading", "lookup", "answering") as it happens.
+async function streamMessage(body, onStage) {
+  let r;
+  try {
+    r = await request('/api/message/stream', { method: 'POST', body, headers: { Accept: 'text/event-stream' } });
+  } catch (e) {
+    if (/not found/i.test(e.message)) return api('/api/message', { method: 'POST', body }); // older server
+    throw e;
+  }
+  const handle = (chunk) => {
+    for (const line of chunk.split('\n')) {
+      if (!line.startsWith('data: ')) continue;
+      const ev = JSON.parse(line.slice(6));
+      if (ev.error) throw new Error(ev.error);
+      if (ev.result) return ev.result;
+      if (ev.stage) onStage(ev);
+    }
+  };
+  if (!r.body?.getReader) { // no streaming support: read it all at once
+    for (const chunk of (await r.text()).split('\n\n')) { const res = handle(chunk); if (res) return res; }
+    throw new Error('The server stopped responding.');
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const res = handle(buf.slice(0, i));
+      buf = buf.slice(i + 2);
+      if (res) { reader.cancel().catch(() => {}); return res; }
+    }
+  }
+  throw new Error('The server stopped responding.');
 }
 
 // ---------- toast ----------
-let toastTimer;
-function toast(text, isErr = false) {
+let toastTimer, toastAction = null;
+function toast(text, isErr = false, action = null) {
   const t = $('#toast');
-  t.textContent = text;
+  t.innerHTML = `<span>${esc(text)}</span>${action ? `<button class="toast-act">${esc(action.label)}</button>` : ''}`;
+  toastAction = action;
   t.classList.toggle('err', isErr);
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), Math.min(9000, 2500 + text.length * 45));
+  toastTimer = setTimeout(() => (t.hidden = true), action ? 6000 : Math.min(9000, 2500 + text.length * 45));
 }
-$('#toast').addEventListener('click', (e) => (e.currentTarget.hidden = true));
+$('#toast').addEventListener('click', (e) => {
+  e.currentTarget.hidden = true;
+  if (e.target.closest('.toast-act') && toastAction) toastAction.run();
+  toastAction = null;
+});
 
 // ---------- tabs ----------
 function setTab(tab) {
   state.tab = tab;
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   composer.hidden = tab !== 'today';
-  document.body.classList.toggle('no-composer', tab !== 'today');
-  window.scrollTo(0, 0);
+  renderRecents();
+  view.scrollTop = 0;
   render();
   if (tab === 'today') loadDay(state.day);
   if (tab === 'weight') loadWeights();
@@ -140,12 +191,13 @@ function renderToday() {
     const kcal = items.reduce((s, e) => s + e.nutrients.kcal, 0);
     meals += `<section class="card meal" style="padding:4px 0">
       <div class="meal-head"><span>${MEAL_LABEL[m]}</span><span class="num">${fmt(kcal)} kcal</span></div>
-      ${items.map((e) => `<button class="entry" data-entry="${e.id}">
+      ${items.map((e) => `<div class="swipe"><button class="swipe-del" data-swdel="${e.id}" tabindex="-1">Delete</button>
+        <button class="entry" data-entry="${e.id}">
           <span class="en"><div>${esc(e.name)}</div><small>${e.source === 'manual' ? 'quick add' : `${e.quantity ? esc(e.quantity) + ' · ' : ''}${fmt(e.grams)} g`}${e.source === 'estimate' ? ' · estimate' : ''}</small></span>
-          <span class="ek">${fmt(e.nutrients.kcal)}</span></button>`).join('')}
+          <span class="ek">${fmt(e.nutrients.kcal)}</span></button></div>`).join('')}
     </section>`;
   }
-  if (!meals) {
+  if (!meals && !chat.msgs.length) {
     meals = `<div class="card empty"><b>Nothing logged ${d.date === d.today ? 'yet' : 'this day'}</b>
       Just say what you ate, the way you'd text a friend.
       <div class="examples">
@@ -155,6 +207,7 @@ function renderToday() {
       </div></div>`;
   }
 
+  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
   view.innerHTML = `
     <div class="daynav">
       <button data-nav="-1" aria-label="Previous day">‹</button>
@@ -176,63 +229,361 @@ function renderToday() {
       </div>
     </section>
     <div class="chips">${chips.join('')}</div>
-    ${meals}`;
+    ${meals}
+    <section id="chat" class="chat" aria-live="polite">${chatHtml()}</section>`;
+  if (atBottom && chat.msgs.length) view.scrollTop = view.scrollHeight;
 }
 
 view.addEventListener('click', (e) => {
   const nav = e.target.closest('[data-nav]');
   if (nav && state.tab === 'today') return loadDay(addDays(state.day, +nav.dataset.nav));
   const ex = e.target.closest('[data-example]');
-  if (ex) { msg.value = ex.dataset.example; msg.focus(); return; }
+  if (ex) { setMsg(ex.dataset.example); msg.focus(); return; }
+  const sd = e.target.closest('[data-swdel]');
+  if (sd) return deleteEntry(+sd.dataset.swdel);
   const en = e.target.closest('[data-entry]');
-  if (en) return openEntrySheet(+en.dataset.entry);
+  if (en) {
+    if (swipe.suppressClick) return;
+    if (en.closest('.swipe.open')) return closeSwipes();
+    return openEntrySheet(+en.dataset.entry);
+  }
+  const act = e.target.closest('[data-act]');
+  if (act) return chatAction(act.dataset.act, act.closest('[data-msg]').dataset.msg);
   const wd = e.target.closest('[data-wdel]');
   if (wd) return deleteWeight(wd.dataset.wdel);
 });
 
-// ---------- talking to it ----------
+// ---------- chat ----------
+// Today's conversation sits under your meals: what you said, Morsel's progress while it works, and its
+// replies, including the foods it found with Log it / Edit buttons. Kept on this phone until midnight.
+const CHAT_KEY = 'morsel.chat';
+function localDay() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+const chat = (() => {
+  try {
+    const c = JSON.parse(localStorage.getItem(CHAT_KEY));
+    if (c && c.date === localDay() && Array.isArray(c.msgs)) return c;
+  } catch {}
+  return { date: localDay(), msgs: [] };
+})();
+let msgSeq = Date.now();
+
+function saveChat() {
+  if (chat.date !== localDay()) { chat.date = localDay(); chat.msgs = chat.msgs.filter((m) => m.kind === 'thinking'); } // new day, new chat
+  chat.msgs = chat.msgs.slice(-40);
+  const keep = chat.msgs.filter((m) => m.kind !== 'thinking');
+  try { localStorage.setItem(CHAT_KEY, JSON.stringify({ date: chat.date, msgs: keep })); } catch {}
+}
+
+function addMsg(m, before = null) {
+  m.id = String(++msgSeq);
+  const i = before ? chat.msgs.indexOf(before) : -1;
+  if (i >= 0) chat.msgs.splice(i, 0, m); else chat.msgs.push(m);
+  saveChat();
+  renderChat(true);
+  return m;
+}
+function updateMsg(m, fields) {
+  Object.assign(m, fields);
+  saveChat();
+  renderChat(true);
+}
+const findMsg = (id) => chat.msgs.find((m) => m.id === id);
+
+function renderChat(scroll = false) {
+  const el = $('#chat');
+  if (!el) return;
+  el.innerHTML = chatHtml();
+  if (scroll) requestAnimationFrame(() => view.scrollTo({ top: view.scrollHeight, behavior: 'smooth' }));
+}
+
+const STAGE = {
+  hearing: () => 'is listening back…',
+  reading: () => 'is reading your message…',
+  lookup: (m) => `is looking up ${listNames(m.foods || [])}…`,
+  answering: () => 'is checking your numbers…',
+};
+function listNames(names) {
+  const n = names.map((x) => x.toLowerCase());
+  if (!n.length) return 'your food';
+  if (n.length > 3) return `${n.length} foods`;
+  return n.length === 1 ? n[0] : n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1];
+}
+
+function chatHtml() {
+  return chat.msgs.map((m) => {
+    if (m.kind === 'thinking') {
+      const slow = Date.now() - m.since > 9000;
+      return `<div class="bubble bot thinking" data-msg="${m.id}"><span class="dots"><i></i><i></i><i></i></span>
+        <span><b>Morsel</b> ${slow ? 'is still working on it…' : STAGE[m.stage](m)}</span></div>`;
+    }
+    if (m.kind === 'draft') return draftCardHtml(m);
+    if (m.kind === 'receipt') {
+      const undo = m.undoUntil > Date.now();
+      return `<div class="bubble bot receipt" data-msg="${m.id}"><span class="tick">✓</span>
+        <span>${esc(m.text)}</span>${undo ? '<button class="link" data-act="undo">Undo</button>' : ''}</div>`;
+    }
+    return `<div class="bubble ${m.who === 'me' ? 'me' : 'bot'}${m.err ? ' err' : ''}" data-msg="${m.id}">${esc(m.text)}</div>`;
+  }).join('');
+}
+
+function draftCardHtml(m) {
+  const dr = m.draft;
+  const tot = { kcal: 0, protein: 0, carbs: 0, fat: 0 };
+  const rows = dr.items.map((it) => {
+    const n = scale(it.per100, it.grams);
+    for (const k in tot) tot[k] += n[k];
+    const tag = it.remembered ? '<span class="tag ok">your usual</span>'
+      : it.source === 'estimate' ? '<span class="tag warn">AI estimate</span>'
+      : it.warn ? '<span class="tag warn">check this</span>' : '';
+    const amount = it.source === 'manual' ? 'your number' : `${it.quantity ? esc(it.quantity) + ' · ' : ''}${fmt(it.grams)} g`;
+    return `<div class="dc-row"><span class="dc-name">${esc(it.name)} ${tag}<small>${amount}${it.source !== 'manual' && it.matched_name ? ' · ' + esc(it.matched_name) : ''}</small></span>
+      <span class="num">${fmt(n.kcal)}</span></div>`;
+  }).join('');
+  const when = dr.day === state.today ? MEAL_LABEL[dr.meal] : `${MEAL_LABEL[dr.meal]}, ${dayLabel(dr.day).toLowerCase()}`;
+  return `<div class="bubble bot dcard" data-msg="${m.id}">
+    <div class="dc-head"><span>Here's what I found</span><span class="muted">${esc(when)}</span></div>
+    ${rows}
+    <div class="dc-total"><span>${nutLine(tot)}</span></div>
+    <div class="dc-actions"><button class="icon" data-act="discard" aria-label="Discard">✕</button>
+      <button class="btn" data-act="edit">Edit</button><button class="btn primary" data-act="log">Log it</button></div>
+  </div>`;
+}
+
+// The thinking bubble's "still working" note appears after a while without a server event.
+setInterval(() => { if (chat.msgs.some((m) => m.kind === 'thinking' && Date.now() - m.since > 9000)) renderChat(); }, 1000);
+
 function setBusy(on) {
   state.busy = on;
   composer.classList.toggle('busy', on);
-  $('#send').innerHTML = on
-    ? '<span class="spinner"></span>'
-    : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 20 4l-4 16-4-6-8-2Z"/></svg>';
+}
+
+function thinking(stage, before = null) {
+  return addMsg({ who: 'bot', kind: 'thinking', stage, since: Date.now() }, before);
+}
+
+// Entries Morsel just logged, so "make that 3 eggs" knows what "that" is.
+function recentIds() {
+  for (let i = chat.msgs.length - 1; i >= 0; i--) {
+    const m = chat.msgs[i];
+    if (m.kind === 'receipt' && !m.undone) return m.entries;
+  }
+  return [];
 }
 
 async function send(text, opts = {}) {
   text = text.trim();
-  if (!text || state.busy) return;
+  if (!text || state.busy) { if (opts.thinking) dropMsg(opts.thinking); return; }
   setBusy(true);
+  setMsg('');
+  const th = opts.thinking || thinking('reading');
+  addMsg({ who: 'me', kind: 'text', text }, th);
+  updateMsg(th, { stage: 'reading', since: Date.now() });
   try {
-    const body = { text, commit: false };
+    const body = { text, commit: false, recent_ids: recentIds() };
     if (state.day && state.day !== state.today) body.day = state.day;
-    const r = await api('/api/message', { method: 'POST', body });
-    msg.value = '';
+    const r = await streamMessage(body, (ev) => updateMsg(th, { ...ev, since: Date.now() }));
     if (r.draft) {
-      openDraft(r.draft);
-      state.draft.voice = !!opts.voice;
+      updateMsg(th, { kind: 'draft', draft: r.draft, voice: !!opts.voice });
       if (opts.voice) speak(r.reply + ' Tap log it to save.');
     } else {
-      toast(r.reply);
+      updateMsg(th, { kind: 'text', text: r.reply });
       if (opts.voice) speak(r.reply);
       if (r.intent === 'log_weight' && r.day !== state.day) state.day = r.day;
+      if (r.updated || r.removed) loadRecents();
       loadDay(state.day);
     }
   } catch (e) {
-    toast(e.message, true);
+    updateMsg(th, { kind: 'text', text: e.message, err: true });
+    if (!msg.value) setMsg(text); // put it back so you can fix it and resend
     if (opts.voice) speak('Sorry, something went wrong.');
   } finally {
     setBusy(false);
   }
 }
 
+function dropMsg(m) {
+  chat.msgs = chat.msgs.filter((x) => x !== m);
+  saveChat();
+  renderChat();
+}
+
+async function chatAction(act, id) {
+  const m = findMsg(id);
+  if (!m) return;
+  if (act === 'edit') return openDraft(m);
+  if (act === 'discard') return updateMsg(m, { kind: 'text', text: 'Discarded.', draft: null });
+  if (act === 'log') return commitDraft(m);
+  if (act === 'undo') return undoReceipt(m);
+}
+
+async function commitDraft(m) {
+  const dr = m.draft;
+  if (!dr.items.length) return toast('Nothing left to log.', true);
+  if (dr.items.some((it) => !(it.grams > 0))) return toast('Every item needs an amount.', true);
+  $$(`[data-msg="${m.id}"] [data-act]`).forEach((b) => (b.disabled = true));
+  try {
+    const r = await api('/api/entries', { method: 'POST', body: {
+      day: dr.day, meal: dr.meal,
+      items: dr.items.map(({ name, quantity, grams, source, source_id, matched_name, per100, lookup }) =>
+        ({ name: name.trim() || 'Food', quantity, grams, source, source_id, matched_name, per100, lookup })),
+    } });
+    if (state.draftMsg === m) closeSheet();
+    showReceipt(r, m);
+    if (m.voice) speak(r.reply);
+    state.day = dr.day;
+    loadDay(dr.day);
+  } catch (err) {
+    $$(`[data-msg="${m.id}"] [data-act]`).forEach((b) => (b.disabled = false));
+    toast(err.message, true);
+  }
+}
+
+const UNDO_MS = 15000;
+function showReceipt(r, m = null) {
+  const kcal = r.logged.reduce((s, e) => s + e.nutrients.kcal, 0);
+  const meal = r.logged[0].meal;
+  const day = r.logged[0].day;
+  const fields = {
+    kind: 'receipt', draft: null, entries: r.logged.map((e) => e.id), undoUntil: Date.now() + UNDO_MS,
+    text: `Logged ${meal}${day !== state.today ? ` (${dayLabel(day).toLowerCase()})` : ''}: ${r.logged.map((e) => e.name).join(', ')} · ${fmt(kcal)} kcal`,
+  };
+  if (m) updateMsg(m, fields); else m = addMsg({ who: 'bot', ...fields });
+  setTimeout(() => renderChat(), UNDO_MS + 100); // hide the Undo button
+  loadRecents();
+}
+
+async function undoReceipt(m) {
+  try {
+    await Promise.all(m.entries.map((id) => request(`/api/entries/${id}`, { method: 'DELETE' }).catch(() => {})));
+    updateMsg(m, { kind: 'text', undone: true, text: 'Undone. ' + m.text.replace(/^Logged/, 'Removed') });
+    loadDay(state.day);
+    loadRecents();
+  } catch (e) { toast(e.message, true); }
+}
+
+// The message box grows to fit its text, so you can read back a whole dictation before it's sent.
+function autosize() {
+  msg.style.height = 'auto';
+  msg.style.height = msg.scrollHeight + 2 + 'px';
+  msg.style.overflowY = msg.scrollHeight + 2 > parseFloat(getComputedStyle(msg).maxHeight) ? 'auto' : 'hidden';
+}
+function setMsg(text) {
+  msg.value = text;
+  autosize();
+}
+msg.addEventListener('input', autosize);
+// Enter sends, like the old one-line box; Shift+Enter still adds a line break.
+msg.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    composer.requestSubmit();
+  }
+});
+
 composer.addEventListener('submit', (e) => {
   e.preventDefault();
-  msg.blur();
   send(msg.value);
 });
 
-// ---------- confirm card for a draft ----------
+// ---------- recent foods: one tap logs it again ----------
+const recentsEl = $('#recents');
+async function loadRecents() {
+  try {
+    state.recents = (await api('/api/recent?limit=12')).items;
+    renderRecents();
+  } catch {}
+}
+function renderRecents() {
+  const items = state.recents || [];
+  recentsEl.hidden = state.tab !== 'today' || !items.length;
+  recentsEl.innerHTML = items.map((e, i) =>
+    `<button type="button" data-recent="${i}">${esc(e.name)} <small>${fmt(e.nutrients.kcal)}</small></button>`).join('');
+}
+recentsEl.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-recent]');
+  if (!b || state.busy) return;
+  const it = state.recents[+b.dataset.recent];
+  b.disabled = true;
+  try {
+    const body = { items: [{ name: it.name, quantity: it.quantity, grams: it.grams, source: it.source,
+      source_id: it.source_id, matched_name: it.matched_name, per100: it.per100 }] };
+    if (state.day && state.day !== state.today) body.day = state.day;
+    const r = await api('/api/entries', { method: 'POST', body });
+    showReceipt(r);
+    loadDay(state.day);
+  } catch (err) { toast(err.message, true); }
+  finally { b.disabled = false; }
+});
+
+// ---------- swipe an entry left to delete it ----------
+const swipe = { el: null, x: 0, y: 0, base: 0, dx: 0, active: false, suppressClick: false };
+const SWIPE_OPEN = -88;
+function closeSwipes(except = null) {
+  document.querySelectorAll('.swipe.open').forEach((s) => {
+    if (s === except) return;
+    s.classList.remove('open');
+    $('.entry', s).style.transform = '';
+  });
+}
+view.addEventListener('pointerdown', (e) => {
+  const en = e.target.closest('.swipe .entry');
+  swipe.suppressClick = false;
+  if (!en || e.pointerType === 'mouse' && e.button !== 0) return;
+  Object.assign(swipe, { el: en, x: e.clientX, y: e.clientY, dx: 0, active: false,
+    base: en.closest('.swipe').classList.contains('open') ? SWIPE_OPEN : 0 });
+});
+view.addEventListener('pointermove', (e) => {
+  if (!swipe.el) return;
+  const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+  if (!swipe.active) {
+    if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { swipe.el = null; return; }
+    if (Math.abs(dx) < 10) return;
+    swipe.active = true;
+    closeSwipes(swipe.el.closest('.swipe'));
+    swipe.el.style.transition = 'none';
+    try { swipe.el.setPointerCapture(e.pointerId); } catch {}
+  }
+  swipe.dx = dx;
+  swipe.el.style.transform = `translateX(${Math.min(0, Math.max(SWIPE_OPEN * 1.6, swipe.base + dx))}px)`;
+});
+function endSwipe() {
+  const en = swipe.el;
+  swipe.el = null;
+  if (!en || !swipe.active) return;
+  swipe.suppressClick = true;
+  setTimeout(() => (swipe.suppressClick = false), 50);
+  en.style.transition = '';
+  const open = swipe.base + swipe.dx < SWIPE_OPEN / 2;
+  en.closest('.swipe').classList.toggle('open', open);
+  en.style.transform = open ? `translateX(${SWIPE_OPEN}px)` : '';
+}
+view.addEventListener('pointerup', endSwipe);
+view.addEventListener('pointercancel', endSwipe);
+
+async function deleteEntry(id) {
+  const e = state.data.entries.find((x) => x.id === id);
+  if (!e) return;
+  try {
+    await request(`/api/entries/${id}`, { method: 'DELETE' });
+    loadDay(state.day);
+    loadRecents();
+    toast(`Deleted ${e.name}.`, false, { label: 'Undo', run: () => restoreEntry(e) });
+  } catch (err) { toast(err.message, true); }
+}
+async function restoreEntry(e) {
+  try {
+    await api('/api/entries', { method: 'POST', body: { day: e.day, meal: e.meal, items: [{
+      name: e.name, quantity: e.quantity, grams: e.grams, source: e.source, source_id: e.source_id,
+      matched_name: e.matched_name, per100: e.per100 }] } });
+    loadDay(state.day);
+    loadRecents();
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------- edit a draft in full (names, other matches, amounts, meal) ----------
 function openSheet(html) {
   sheetBody.innerHTML = html;
   sheet.hidden = false;
@@ -240,12 +591,16 @@ function openSheet(html) {
 function closeSheet() {
   sheet.hidden = true;
   sheetBody.innerHTML = '';
+  const m = state.draftMsg;
   state.draft = null;
+  state.draftMsg = null;
+  if (m) { saveChat(); renderChat(); } // keep edits made in the sheet on the chat card
 }
 sheet.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeSheet(); });
 
-function openDraft(draft) {
-  state.draft = structuredClone(draft);
+function openDraft(m) {
+  state.draftMsg = m;
+  state.draft = m.draft; // edited in place, so the chat card shows the changes
   renderDraft();
 }
 
@@ -271,6 +626,7 @@ function renderDraft() {
       <div class="dtop"><input class="dname" data-name="${i}" value="${esc(it.name)}" aria-label="Name"><button class="icon" data-remove="${i}" aria-label="Remove">✕</button></div>
       <div class="dmeta">
         <span class="tag ${it.source === 'estimate' ? 'warn' : ''}">${SOURCE_LABEL[it.source] || esc(it.source)}</span>
+        ${it.remembered ? '<span class="tag ok">your usual</span>' : ''}
         ${it.warn ? '<span class="tag warn">double-check this match</span>' : ''}
         ${it.quantity ? `<span class="qty">“${esc(it.quantity)}”</span>` : ''}
       </div>
@@ -285,12 +641,12 @@ function renderDraft() {
   const tot = draftTotals();
   openSheet(`
     <h3>Log this?</h3>
-    <div class="sub">${dayLabel(dr.day)} · check the amounts, then tap Log.</div>
+    <div class="sub">${dayLabel(dr.day)} · pick a different match or fix an amount. Morsel remembers your choice next time.</div>
     ${items || '<div class="empty">No items left.</div>'}
     <div class="dfoot">
       <div class="field"><select data-meal aria-label="Meal">${MEALS.map((m) => `<option value="${m}" ${m === dr.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
       <div class="dtotal"><span class="muted">Total</span><span data-total>${nutLine(tot)}</span></div>
-      <div class="row"><button class="btn" data-close>Cancel</button><button class="btn primary" data-commit ${dr.items.length ? '' : 'disabled'}>Log it</button></div>
+      <div class="row"><button class="btn" data-close>Done</button><button class="btn primary" data-commit ${dr.items.length ? '' : 'disabled'}>Log it</button></div>
     </div>`);
 }
 
@@ -315,7 +671,7 @@ sheetBody.addEventListener('change', (e) => {
   if (t.dataset.cand != null) {
     const it = dr.items[+t.dataset.cand];
     const c = it.candidates[+t.value];
-    Object.assign(it, { source: c.source, source_id: c.id, per100: c.per100, warn: false,
+    Object.assign(it, { source: c.source, source_id: c.id, per100: c.per100, warn: false, remembered: false,
       matched_name: c.name + (c.brand ? ' · ' + c.brand : '') });
     renderDraft();
   } else if (t.dataset.meal != null) {
@@ -323,32 +679,16 @@ sheetBody.addEventListener('change', (e) => {
   }
 });
 
-sheetBody.addEventListener('click', async (e) => {
+sheetBody.addEventListener('click', (e) => {
   const rm = e.target.closest('[data-remove]');
   if (rm && state.draft) {
     state.draft.items.splice(+rm.dataset.remove, 1);
     return renderDraft();
   }
   const commit = e.target.closest('[data-commit]');
-  if (commit && state.draft) {
-    const dr = state.draft;
-    if (dr.items.some((it) => !(it.grams > 0))) return toast('Every item needs an amount.', true);
+  if (commit && state.draftMsg) {
     commit.disabled = true;
-    try {
-      const r = await api('/api/entries', { method: 'POST', body: {
-        day: dr.day, meal: dr.meal,
-        items: dr.items.map(({ name, quantity, grams, source, source_id, matched_name, per100 }) =>
-          ({ name: name.trim() || 'Food', quantity, grams, source, source_id, matched_name, per100 })),
-      } });
-      closeSheet();
-      toast(r.reply);
-      if (dr.voice) speak(r.reply);
-      state.day = dr.day;
-      loadDay(dr.day);
-    } catch (err) {
-      commit.disabled = false;
-      toast(err.message, true);
-    }
+    commitDraft(state.draftMsg).finally(() => { commit.disabled = false; });
   }
 });
 
@@ -649,14 +989,16 @@ async function startWhisper() {
     const blob = new Blob(chunks, { type });
     if (blob.size < 1000) { micState('idle'); return; }
     micState('transcribing');
+    const th = thinking('hearing');
     const fd = new FormData();
     fd.append('file', blob, 'voice.' + (type.includes('webm') ? 'webm' : type.includes('ogg') ? 'ogg' : 'm4a'));
-    let text = '', failed = false;
+    let text = '', error = '';
     try { text = (await api('/api/transcribe', { method: 'POST', body: fd })).text; }
-    catch (e) { failed = true; toast(e.message, true); }
+    catch (e) { error = e.message; }
     micState('idle');
-    if (text) { msg.value = text; send(text, { voice: true }); }
-    else if (!failed) toast("Couldn't make out any words. Try again a little closer to the mic.", true);
+    if (text) send(text, { voice: true, thinking: th });
+    else updateMsg(th, { kind: 'text', err: true,
+      text: error || "I couldn't make out any words. Try again a little closer to the mic." });
   };
   rec.start(250);
   micState('listening');
@@ -670,7 +1012,7 @@ function startBrowserRecognition() {
   voice.recognizer = r;
   r.lang = 'en-US';
   r.interimResults = true;
-  r.onresult = (e) => { msg.value = Array.from(e.results).map((x) => x[0].transcript).join(''); };
+  r.onresult = (e) => { setMsg(Array.from(e.results).map((x) => x[0].transcript).join('')); };
   r.onerror = (e) => { if (e.error !== 'no-speech' && e.error !== 'aborted') toast('Voice input failed: ' + e.error, true); };
   r.onend = () => {
     voice.recognizer = null;
@@ -688,7 +1030,7 @@ function micToggle() {
   if (window.speechSynthesis) speechSynthesis.cancel();
   if (voice.rec) { voice.rec.stop(); return; }           // tap again = done talking
   if (voice.recognizer) { voice.recognizer.stop(); return; }
-  msg.value = '';
+  setMsg('');
   if (micBtn.dataset.mode === 'whisper') startWhisper();
   else if (SR) startBrowserRecognition();
 }
@@ -700,4 +1042,5 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.tab === 'today' && sheet.hidden) loadDay(state.day);
 });
 setTab('today');
+loadRecents();
 api('/api/settings').then((s) => { state.settings = s; setupMic(); }).catch(() => {});

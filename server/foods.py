@@ -192,6 +192,51 @@ def manual_item(item: dict, kcal: float) -> dict:
     }
 
 
+# ---------- remembered matches ----------
+# When you log a food, the database match you kept (and the amount, for the same quantity) is remembered under
+# the food's name and search words. Next time the same food comes up it is used straight away, with no lookup.
+
+def pref_keys(lookup: dict) -> list[str]:
+    brand = lookup.get("brand") or ""
+    keys = []
+    for text in (f"{brand} {lookup.get('name') or ''}", f"{brand} {lookup.get('search') or ''}"):
+        toks = sorted(set(_tokens(text)))
+        key = "pref|" + " ".join(toks)
+        if toks and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _same_quantity(a, b) -> bool:
+    norm = lambda q: " ".join(str(q or "").lower().split())
+    return norm(a) == norm(b)
+
+
+def remember(lookup: dict, item: dict) -> None:
+    """Called when items are logged: remember the match kept for this food."""
+    if item.get("source") not in ("usda", "off") or not item.get("source_id"):
+        return
+    data = {
+        "match": {"source": item["source"], "id": item["source_id"], "name": item.get("matched_name") or item["name"],
+                  "brand": None, "per100": item["per100"]},
+        "quantity": item.get("quantity"),
+        "grams": item.get("grams"),
+    }
+    for key in pref_keys(lookup):
+        db.pref_put(key, data)
+
+
+def _cached_candidates(query: str, scoring_query: str, branded: bool) -> list[dict]:
+    """Earlier lookup results for this food, from the local cache only (no network)."""
+    keys = [f"usda|{','.join(GENERIC_TYPES)}|{query.lower()}", f"off|{query.lower()}"]
+    if branded:
+        keys = [f"off|{scoring_query.lower()}", f"usda|Branded|{scoring_query.lower()}"] + keys
+    out = []
+    for k in keys:
+        out += db.cache_get(k) or []
+    return out
+
+
 async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
     """Turn one parsed item into a draft row with per-100 g nutrition and alternative matches."""
     query = (item.get("search") or "").strip()
@@ -204,7 +249,12 @@ async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
 
     query = query or (item.get("name") or "").strip()
     scoring_query = f"{brand} {query}".strip()
+    lookup = {"name": item.get("name"), "search": query, "brand": brand or None}
     cands: list[dict] = []
+
+    pref = next((p for k in pref_keys(lookup) if (p := db.pref_get(k))), None)
+    if pref:
+        return _from_pref(item, lookup, pref, query, scoring_query, user_kcal)
 
     if item.get("branded"):
         # Ask both branded sources at once instead of waiting on one before trying the other.
@@ -256,6 +306,36 @@ async def resolve_item(client: httpx.AsyncClient, item: dict) -> dict:
         "estimated": estimated,
         "warn": warn,
         "candidates": [{k: c[k] for k in ("source", "id", "name", "brand", "per100")} for c in ranked],
+        "lookup": lookup,
+        "remembered": False,
+    }
+
+
+def _from_pref(item: dict, lookup: dict, pref: dict, query: str, scoring_query: str, user_kcal) -> dict:
+    match = pref["match"]
+    others = [c for c in _cached_candidates(query, scoring_query, bool(item.get("branded")))
+              if (c["source"], c["id"]) != (match["source"], match["id"])]
+    ranked = [match] + sorted(others, key=lambda c: -_score(scoring_query, c))[:5]
+    per100 = match["per100"]
+    grams = float(item.get("grams") or 100)
+    if pref.get("grams") and _same_quantity(pref.get("quantity"), item.get("quantity")):
+        grams = float(pref["grams"])
+    if user_kcal and per100.get("kcal"):
+        grams = max(1.0, min(user_kcal * 100 / per100["kcal"], 5000.0))
+    return {
+        "name": item.get("name") or query,
+        "quantity": item.get("quantity"),
+        "grams": round(grams, 1),
+        "source": match["source"],
+        "source_id": match["id"],
+        "matched_name": match["name"],
+        "per100": per100,
+        "nutrients": db.scale(per100, grams),
+        "estimated": False,
+        "warn": False,
+        "candidates": [{k: c.get(k) for k in ("source", "id", "name", "brand", "per100")} for c in ranked],
+        "lookup": lookup,
+        "remembered": True,
     }
 
 

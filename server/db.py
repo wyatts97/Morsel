@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS activity (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS food_prefs (
+  key TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS food_cache (
   key TEXT PRIMARY KEY,
   data TEXT NOT NULL,
@@ -127,12 +132,41 @@ def get_entry(entry_id: int) -> dict | None:
 
 
 def update_entry(entry_id: int, fields: dict) -> dict | None:
-    allowed = {k: v for k, v in fields.items() if k in ("grams", "meal", "name", "day") and v is not None}
+    allowed = {k: v for k, v in fields.items() if k in ("grams", "meal", "name", "day", "quantity") and v is not None}
     if allowed:
         sets = ", ".join(f"{k}=?" for k in allowed)
         with conn() as c:
             c.execute(f"UPDATE entries SET {sets} WHERE id=?", (*allowed.values(), entry_id))
     return get_entry(entry_id)
+
+
+def get_entries(ids: list[int]) -> list[dict]:
+    if not ids:
+        return []
+    with conn() as c:
+        rows = c.execute(f"SELECT * FROM entries WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids).fetchall()
+    return [_entry(r) for r in rows]
+
+
+def last_batch(max_age_hours: float = 3) -> list[dict]:
+    """The entries from the most recent log (saved together), if it was in the last few hours."""
+    with conn() as c:
+        row = c.execute("SELECT created_at FROM entries WHERE created_at >= datetime('now', ?)"
+                        " ORDER BY id DESC LIMIT 1", (f"-{max_age_hours} hours",)).fetchone()
+        if not row:
+            return []
+        rows = c.execute("SELECT * FROM entries WHERE created_at=? ORDER BY id", (row["created_at"],)).fetchall()
+    return [_entry(r) for r in rows]
+
+
+def recent_foods(limit: int = 8, days: int = 30) -> list[dict]:
+    """Your most recently logged foods, one per name, newest first."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM entries WHERE id IN (SELECT MAX(id) FROM entries"
+            " WHERE created_at >= datetime('now', ?) GROUP BY lower(name)) ORDER BY id DESC LIMIT ?",
+            (f"-{days} days", limit)).fetchall()
+    return [_entry(r) for r in rows]
 
 
 def delete_entry(entry_id: int) -> bool:
@@ -238,6 +272,23 @@ def save_settings(values: dict) -> dict:
                     (k, json.dumps(v)),
                 )
     return get_settings()
+
+
+# ---------- remembered matches: the database food you picked last time for a given food ----------
+
+def pref_get(key: str) -> dict | None:
+    with conn() as c:
+        row = c.execute("SELECT data FROM food_prefs WHERE key=?", (key,)).fetchone()
+    return json.loads(row["data"]) if row else None
+
+
+def pref_put(key: str, data: dict) -> None:
+    with conn() as c:
+        c.execute(
+            "INSERT INTO food_prefs (key, data) VALUES (?,?)"
+            " ON CONFLICT(key) DO UPDATE SET data=excluded.data, updated_at=datetime('now')",
+            (key, json.dumps(data)),
+        )
 
 
 # ---------- food lookup cache ----------

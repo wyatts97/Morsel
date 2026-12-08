@@ -39,6 +39,7 @@ Things you can say:
 | "protein bar, 210 calories" | looks up the food, but uses your calorie number |
 | "weighed 182.4 this morning" | logs your weight |
 | "same lunch as yesterday" | copies yesterday's lunch |
+| "make that 3 eggs" / "move it to dinner" / "remove the butter" | fixes what you just logged |
 | "how much protein do I have left?" | answers from your data |
 
 ---

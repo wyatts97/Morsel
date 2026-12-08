@@ -1,13 +1,15 @@
 """Morsel API + static web app."""
 import asyncio
+import json
 import logging
 import mimetypes
 import secrets
 import time
 from datetime import date, timedelta
-from typing import Literal, Optional
+from typing import Awaitable, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -76,6 +78,15 @@ class MessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     commit: bool = False          # True = log straight away (Siri shortcut); False = return a draft to confirm
     day: Optional[date] = None    # the day the app is showing; "today" in the message means this day
+    # Entries the app just logged, so "make that 3 eggs" knows what "that" is. Empty = the server's last log.
+    recent_ids: list[int] = Field(default_factory=list, max_length=50)
+
+
+class Lookup(BaseModel):
+    """What the AI parsed for an item, so the match you keep can be remembered for next time."""
+    name: Optional[str] = Field(None, max_length=120)
+    search: Optional[str] = Field(None, max_length=120)
+    brand: Optional[str] = Field(None, max_length=60)
 
 
 class ItemIn(BaseModel):
@@ -86,11 +97,12 @@ class ItemIn(BaseModel):
     source_id: Optional[str] = None
     matched_name: Optional[str] = None
     per100: dict[str, float]
+    lookup: Optional[Lookup] = None
 
 
 class EntriesIn(BaseModel):
-    day: date
-    meal: Meal
+    day: Optional[date] = None    # default today
+    meal: Optional[Meal] = None   # default: the meal for this time of day (today) or snack
     items: list[ItemIn] = Field(min_length=1)
 
 
@@ -195,20 +207,35 @@ def question_context(today: str) -> dict:
 
 # ---------- the main endpoint: talk to it ----------
 
-@app.post("/api/message", dependencies=[Depends(auth)])
-async def message(body: MessageIn):
+Emit = Callable[..., Awaitable[None]]
+
+
+async def _no_progress(stage: str, **info) -> None:
+    pass
+
+
+def default_meal_for(day: str) -> str:
+    now = timeutil.now()
+    return timeutil.default_meal(now) if day == now.date().isoformat() else "snack"
+
+
+async def handle_message(body: MessageIn, emit: Emit = _no_progress) -> dict:
+    """Understand one message and act on it. `emit` reports progress to the app as it goes."""
     now = timeutil.now()
     s = db.get_settings()
+    recent = db.get_entries(body.recent_ids) if body.recent_ids else db.last_batch()
+
+    await emit("reading")
     started = time.perf_counter()
     try:
-        p = await llm.parse(body.text, now, s["weight_unit"])
+        p = await llm.parse(body.text, now, s["weight_unit"], recent)
     except llm.LLMError as e:
         raise HTTPException(502, f"AI unavailable: {e}")
     log.info("Understood message in %.1f s (%s)", time.perf_counter() - started, p["intent"])
 
     base_day = body.day or now.date()
     day = (base_day + timedelta(days=p["day_offset"])).isoformat()
-    meal = p["meal"] or (timeutil.default_meal(now) if day == now.date().isoformat() else "snack")
+    meal = p["meal"] or default_meal_for(day)
     result = {"intent": p["intent"], "day": day}
 
     if p["intent"] == "log_weight":
@@ -224,6 +251,7 @@ async def message(body: MessageIn):
         return {**result, "reply": f"Logged weight: {db.from_kg(db.to_kg(w['value'], w['unit']), unit)} {unit}.{trend}"}
 
     if p["intent"] == "log_food":
+        await emit("lookup", foods=[i["name"] for i in p["items"]])
         started = time.perf_counter()
         items = await foods.resolve_items(p["items"])
         log.info("Looked up %d food(s) in %.1f s", len(items), time.perf_counter() - started)
@@ -256,7 +284,11 @@ async def message(body: MessageIn):
             return {**result, "logged": logged, "reply": describe_logged(target_meal, logged) + left_today_line(day)}
         return {**result, "draft": {"day": day, "meal": target_meal, "items": items}, "reply": draft_reply(items)}
 
+    if p["intent"] == "edit":
+        return {**result, **apply_edit(p["edit"], recent)}
+
     if p["intent"] == "question":
+        await emit("answering")
         try:
             reply = await llm.answer(body.text, question_context(now.date().isoformat()))
         except llm.LLMError as e:
@@ -264,16 +296,108 @@ async def message(body: MessageIn):
         return {**result, "reply": reply}
 
     return {**result, "reply": "I can log food (\"two eggs and toast\"), your weight (\"weighed 182 today\"), "
-                               "repeat a meal (\"same lunch as yesterday\") or answer questions about your day."}
+                               "repeat a meal (\"same lunch as yesterday\"), fix what you just logged "
+                               "(\"make that 3 eggs\") or answer questions about your day."}
+
+
+def _pick(recent: list[dict], name: str | None) -> list[dict]:
+    """Which of the just-logged entries an edit is about."""
+    if not name:
+        return recent
+    want = set(foods._tokens(name))
+    scored = [(len(want & set(foods._tokens(f"{e['name']} {e.get('matched_name') or ''}"))), e) for e in recent]
+    best = max((n for n, _ in scored), default=0)
+    if best:
+        return [e for n, e in scored if n == best][:1]
+    return recent if len(recent) == 1 else []
+
+
+def apply_edit(edit: dict, recent: list[dict]) -> dict:
+    if not recent:
+        return {"reply": "There's nothing logged in the last few hours to change. Tap an entry to edit it."}
+    targets = _pick(recent, edit["item"])
+    if not targets:
+        names = ", ".join(e["name"] for e in recent)
+        return {"reply": f"I couldn't tell which one you meant. You just logged: {names}."}
+    if edit["grams"] and len(targets) > 1:
+        names = " or ".join(e["name"] for e in targets)
+        return {"reply": f"Which one should change, {names}?"}
+    if edit["remove"]:
+        for e in targets:
+            db.delete_entry(e["id"])
+        return {"removed": [e["id"] for e in targets],
+                "reply": f"Removed {', '.join(e['name'] for e in targets)}." + left_today_line(targets[0]["day"])}
+    fields = {k: v for k, v in (("grams", edit["grams"]), ("meal", edit["meal"])) if v}
+    if edit["grams"]:
+        # Keep the label in step with the new amount ("3"), or drop it when only grams were given.
+        fields["quantity"] = edit.get("quantity") or ""
+    updated = [db.update_entry(e["id"], fields) for e in targets]
+    parts = []
+    for e in updated:
+        bits = []
+        if "grams" in fields:
+            bits.append(f"{e['grams']:g} g, {e['nutrients']['kcal']:,.0f} kcal")
+        if "meal" in fields:
+            bits.append(f"moved to {e['meal']}")
+        parts.append(f"{e['name']} ({'; '.join(bits)})")
+    return {"updated": updated, "reply": "Updated " + ", ".join(parts) + "." + left_today_line(updated[0]["day"])}
+
+
+@app.post("/api/message", dependencies=[Depends(auth)])
+async def message(body: MessageIn):
+    return await handle_message(body)
+
+
+@app.post("/api/message/stream", dependencies=[Depends(auth)])
+async def message_stream(body: MessageIn):
+    """Same as /api/message, as server-sent events: progress steps, then {"result": ...} or {"error": ...}.
+    The app uses this to show what Morsel is doing while you wait."""
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def emit(stage: str, **info) -> None:
+        await queue.put({"stage": stage, **info})
+
+    async def run() -> None:
+        try:
+            await queue.put({"result": await handle_message(body, emit)})
+        except HTTPException as e:
+            await queue.put({"error": e.detail})
+        except Exception:
+            log.exception("Message failed")
+            await queue.put({"error": "Something went wrong on the server."})
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(run())
+
+    async def events():
+        yield ": start\n\n"
+        while (item := await queue.get()) is not None:
+            yield f"data: {json.dumps(item)}\n\n"
+        await task
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 # ---------- entries ----------
 
 @app.post("/api/entries", dependencies=[Depends(auth)])
 def add_entries(body: EntriesIn):
-    day = body.day.isoformat()
-    logged = db.add_entries(day, body.meal, [i.model_dump() for i in body.items])
-    return {"logged": logged, "reply": describe_logged(body.meal, logged) + left_today_line(day)}
+    day = (body.day or timeutil.today()).isoformat()
+    meal = body.meal or default_meal_for(day)
+    items = [i.model_dump(exclude={"lookup"}) for i in body.items]
+    logged = db.add_entries(day, meal, items)
+    for i, item in zip(body.items, items):
+        if i.lookup:
+            foods.remember(i.lookup.model_dump(), item)
+    return {"logged": logged, "reply": describe_logged(meal, logged) + left_today_line(day)}
+
+
+@app.get("/api/recent", dependencies=[Depends(auth)])
+def recent(limit: int = Query(8, ge=1, le=20)):
+    """Foods you logged lately, for one-tap re-logging."""
+    return {"items": db.recent_foods(limit)}
 
 
 @app.patch("/api/entries/{entry_id}", dependencies=[Depends(auth)])
