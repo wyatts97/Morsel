@@ -1,6 +1,7 @@
 // Caches the app shell so it opens instantly; API calls always go to the network.
-const CACHE = 'morsel-v5';
-const SHELL = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'];
+const CACHE = 'morsel-v6';
+// app.js and style.css are loaded with ?v=<hash> and cached as they are fetched.
+const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

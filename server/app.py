@@ -1,5 +1,6 @@
 """Morsel API + static web app."""
 import asyncio
+import hashlib
 import json
 import logging
 import mimetypes
@@ -9,7 +10,7 @@ from datetime import date, timedelta
 from typing import Awaitable, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -550,6 +551,23 @@ def transcribe(file: UploadFile = File(...)):
 @app.get("/api/ping")
 def ping():
     return {"ok": True}
+
+
+def asset_version() -> str:
+    """Changes whenever app.js or style.css changes."""
+    h = hashlib.sha1()
+    for name in ("app.js", "style.css"):
+        h.update((WEB_DIR / name).read_bytes())
+    return h.hexdigest()[:10]
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+def index():
+    # The page links to /style.css?v=<hash> and /app.js?v=<hash>, so after an update the phone always loads
+    # the matching files instead of an old copy it kept (iOS home-screen apps hold on to CSS stubbornly).
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
+    return HTMLResponse(html)
 
 
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
