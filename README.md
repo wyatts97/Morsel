@@ -47,7 +47,7 @@ This runs Morsel and Ollama together, restarts them after a reboot, and download
 On a Linux home server with Docker:
 
 ```bash
-git clone <your repo URL> morsel && cd morsel
+git clone https://github.com/wyatts97/Morsel.git morsel && cd morsel
 cp .env.example .env
 nano .env
 ```
