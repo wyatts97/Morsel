@@ -1040,14 +1040,16 @@ function micToggle() {
 micBtn.addEventListener('click', micToggle);
 
 // ---------- start ----------
-// iOS 26 bug workaround: a home-screen app's full-screen frame can come out shorter than the screen, leaving
-// a blank strip under the tab bar. A standalone app always fills the whole screen, so size it to the screen.
+// iOS 26 home-screen apps can get a window that stops short of the screen bottom (793 of 852 pt on an
+// iPhone 14 Pro); iOS paints the strip below it but draws no content there. That window already ends above
+// the home indicator, so the tab bar only needs whatever part of the inset still overlaps the window.
 function fitScreen() {
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  if (!standalone || !/iPhone|iPad|iPod/.test(navigator.userAgent)) return; // the CSS default is right
   const landscape = matchMedia('(orientation: landscape)').matches;
   const screenH = landscape ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
-  const short = standalone && /iPhone|iPad|iPod/.test(navigator.userAgent) && window.innerHeight < screenH;
-  document.documentElement.style.setProperty('--app-h', short ? screenH + 'px' : '100%');
+  const missing = Math.max(0, screenH - window.innerHeight);
+  document.documentElement.style.setProperty('--safe-b', `max(0px, min(env(safe-area-inset-bottom, 0px), 34px) - ${missing}px)`);
 }
 fitScreen();
 window.addEventListener('resize', fitScreen);

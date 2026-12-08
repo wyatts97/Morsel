@@ -13,7 +13,7 @@
   --fat: #ff9bb8;
   --warn: #ffb547;
   --radius: 18px;
-  --tabs-h: 50px;
+  --tabs-h: 56px;
   /* The home-indicator strip. Capped at 34px (its size on every Face ID iPhone) in case iOS reports more. */
   --safe-b: min(env(safe-area-inset-bottom, 0px), 34px);
   color-scheme: dark;
@@ -33,10 +33,7 @@ html, body { margin: 0; background: var(--bg); color: var(--text); height: 100%;
    collapse, and the composer and tab bar (in normal flow below <main>) can't move or change size. */
 body {
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  position: fixed; top: 0; left: 0; right: 0;
-  /* iOS 26 home-screen apps can size a full-screen fixed frame too short, leaving a blank strip under the
-     tab bar; app.js sets --app-h to the real screen height there. Elsewhere this is just the full window. */
-  height: var(--app-h, 100%);
+  position: fixed; inset: 0;
   display: flex; flex-direction: column;
   -webkit-font-smoothing: antialiased;
 }
@@ -194,9 +191,9 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 }
 #tabs button {
   flex: 1; border: 0; background: none; color: var(--dim);
-  display: grid; justify-items: center; align-content: center; gap: 2px; font-size: 11px;
+  display: grid; justify-items: center; align-content: center; gap: 3px; font-size: 11.5px; font-weight: 500;
 }
-#tabs button svg { width: 23px; height: 23px; }
+#tabs button svg { width: 27px; height: 27px; }
 #tabs button.active { color: var(--accent); }
 
 /* bottom sheet */
