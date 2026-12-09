@@ -13,11 +13,12 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db, foods, llm, timeutil, voice
+from . import auth, config, db, foods, llm, net, timeutil, voice
 
 # Windows' registry sometimes maps .js to text/plain, which browsers refuse to run as a module/service worker.
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("application/wasm", ".wasm")  # the barcode reader; browsers compile it while it downloads
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("morsel")
@@ -50,12 +51,26 @@ async def warm_up_ai():
     asyncio.get_running_loop().create_task(llm.warm_up(db.DEFAULT_SETTINGS["weight_unit"]))
 
 
+@app.on_event("shutdown")
+async def close_connections():
+    await net.close_all()
+
+
+# Files whose address changes whenever they do, so phones can keep them for good without asking again.
+IMMUTABLE = "public, max-age=31536000, immutable"
+
+
 @app.middleware("http")
 async def cache_headers(request, call_next):
     """Stop Cloudflare's edge (and Safari) from serving stale app files or caching API data."""
     response = await call_next(request)
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+    elif response.status_code == 200 and (
+            path.startswith("/vendor/")  # named with their version
+            or path in ("/app.js", "/style.css") and request.query_params.get("v") == asset_version()):
+        response.headers["Cache-Control"] = IMMUTABLE
     else:
         response.headers.setdefault("Cache-Control", "no-cache")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -83,6 +98,7 @@ class Lookup(BaseModel):
     name: Optional[str] = Field(None, max_length=120)
     search: Optional[str] = Field(None, max_length=120)
     brand: Optional[str] = Field(None, max_length=60)
+    barcode: Optional[str] = Field(None, pattern=r"^\d{8,14}$")  # scanned: remember the amount for this product
 
 
 class ItemIn(BaseModel):
@@ -468,6 +484,23 @@ async def search(q: str = Query(min_length=2, max_length=120)):
     return {"results": await foods.search(q)}
 
 
+@app.get("/api/barcode/{code}")
+async def barcode(code: str, day: Optional[date] = None, user: User = CurrentUser):
+    """Look up a scanned barcode. Like a message, it returns a draft to confirm (nothing is logged yet),
+    or found: false if neither food database knows the product."""
+    try:
+        if len(code) > 40:
+            raise ValueError
+        code, item = await foods.resolve_barcode(user["id"], code)
+    except ValueError:
+        raise HTTPException(422, "That doesn't look like a product barcode. Check the numbers and try again.")
+    if not item:
+        return {"found": False, "code": code}
+    d = (day or timeutil.today()).isoformat()
+    return {"found": True, "code": code, "draft": {"day": d, "meal": default_meal_for(d), "items": [item]},
+            "reply": draft_reply([item])}
+
+
 # ---------- weight, health sync, summary for the widget ----------
 
 @app.post("/api/weight")
@@ -805,12 +838,32 @@ def ping():
     return {"ok": True}
 
 
+_asset_version: tuple = (None, "")
+
+
 def asset_version() -> str:
-    """Changes whenever app.js or style.css changes."""
-    h = hashlib.sha1()
-    for name in ("app.js", "style.css"):
-        h.update((WEB_DIR / name).read_bytes())
-    return h.hexdigest()[:10]
+    """Changes whenever app.js or style.css changes. Only hashed again when a file's size or time changes."""
+    global _asset_version
+    files = [WEB_DIR / name for name in ("app.js", "style.css")]
+    stamp = tuple((s.st_mtime_ns, s.st_size) for s in (f.stat() for f in files))
+    if _asset_version[0] != stamp:
+        h = hashlib.sha1()
+        for f in files:
+            h.update(f.read_bytes())
+        _asset_version = (stamp, h.hexdigest()[:10])
+    return _asset_version[1]
+
+
+def boot_data(user: dict) -> dict:
+    """Everything the app needs to show its first screen, written into the page so it can draw straight away
+    instead of asking for it piece by piece (each a round trip through the tunnel)."""
+    uid = user["id"]
+    return {
+        "auth": {"user": user_out(user), "needs_setup": False, "registration": config.REGISTRATION},
+        "day": day_payload(uid, timeutil.today().isoformat()),
+        "settings": {**db.get_settings(uid), "_server": server_info()},
+        "recents": db.recent_foods(uid, 12),
+    }
 
 
 @app.get("/", include_in_schema=False)
@@ -818,11 +871,24 @@ def asset_version() -> str:
 def index(request: Request):
     # The page links to /style.css?v=<hash> and /app.js?v=<hash>, so after an update the phone always loads
     # the matching files instead of an old copy it kept (iOS home-screen apps hold on to CSS stubbornly).
-    user = auth.cookie_user(request)
-    icon = db.get_settings(user["id"]).get("app_icon", "light") if user else "light"
+    cookies = Response()
+    try:
+        user = auth.current_user(request, cookies)  # like any request, keeps a session that's in use from expiring
+    except HTTPException:
+        user = None
+    # Signed out, there is nothing to put in: the app asks /api/auth/status itself. That is also what the
+    # service worker's offline copy of the page gets, so offline it says "not connected", not "sign in".
+    data = boot_data(user) if user else None
+    icon = data["settings"].get("app_icon", "light") if data else "light"
+    # "<" is escaped so nothing in the data (a food's name, say) can end the <script> it sits in.
+    boot = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
     html = ((WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
-            .replace("__ICON_SUFFIX__", "-dark" if icon == "dark" else "").replace("__ICON__", icon))
-    return HTMLResponse(html)
+            .replace("__ICON_SUFFIX__", "-dark" if icon == "dark" else "").replace("__ICON__", icon)
+            .replace("__BOOT__", boot))  # last, so the other placeholders are never looked for in your data
+    # The page holds your data now, so it is never stored on the way (the service worker doesn't keep it either).
+    response = HTMLResponse(html, headers={"Cache-Control": "no-store"})
+    response.raw_headers += [h for h in cookies.raw_headers if h[0] == b"set-cookie"]
+    return response
 
 
 @app.get("/widget/morsel-widget.js", include_in_schema=False)

@@ -141,13 +141,16 @@ $('#toast').addEventListener('click', (e) => {
 });
 
 // ---------- tabs ----------
-function setTab(tab) {
+// load: false when the data is already fresh (at start-up, it comes written into the page).
+function setTab(tab, { load = true } = {}) {
   state.tab = tab;
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   composer.hidden = tab !== 'today';
+  if (tab !== 'today') closeScanner();
   renderRecents();
   view.scrollTop = 0;
   render();
+  if (!load) return;
   if (tab === 'today') loadDay(state.day);
   if (tab === 'weight') loadWeights();
   if (tab === 'settings') loadSettings();
@@ -212,7 +215,8 @@ function renderToday() {
         <button data-example="2 scrambled eggs and toast with butter">“2 scrambled eggs and toast with butter”</button>
         <button data-example="chipotle chicken burrito bowl for lunch">“chipotle chicken burrito bowl for lunch”</button>
         <button data-example="weighed 182.4 this morning">“weighed 182.4 this morning”</button>
-      </div></div>`;
+      </div>
+      <p class="scan-tip">Something in a package? Tap the barcode button by the message box to scan it.</p></div>`;
   }
 
   const wt = d.water || { total_ml: 0, goal_ml: 1893, unit: 'oz', entries: [] };
@@ -360,6 +364,7 @@ const STAGE = {
   hearing: () => 'is listening back…',
   reading: () => 'is reading your message…',
   lookup: (m) => `is looking up ${listNames(m.foods || [])}…`,
+  barcode: () => 'is looking up that barcode…',
   answering: () => 'is checking your numbers…',
 };
 function listNames(names) {
@@ -687,6 +692,8 @@ function openDraft(m) {
   renderDraft();
 }
 
+const servingsOf = (it) => Math.round((it.grams / it.serving_g) * 100) / 100;
+
 function draftTotals() {
   const tot = { kcal: 0, protein: 0, carbs: 0, fat: 0 };
   for (const it of state.draft.items) {
@@ -715,7 +722,8 @@ function renderDraft() {
       </div>
       ${picker}
       <div class="drow">
-        <label class="grams"><input type="number" inputmode="decimal" min="1" step="1" data-grams="${i}" value="${Math.round(it.grams)}"> ${unitOf(it)}</label>
+        <label class="grams"><input type="number" inputmode="decimal" min="1" step="1" data-grams="${i}" value="${Math.round(it.grams)}" aria-label="Amount in ${unitOf(it) === 'g' ? 'grams' : 'kcal'}"> ${unitOf(it)}</label>
+        ${it.serving_g ? `<label class="grams serv"><input type="number" inputmode="decimal" min="0" step="0.5" data-serv="${i}" value="${servingsOf(it)}" aria-label="Servings"> serv.</label>` : ''}
         <span class="dn" data-dn="${i}">${nutLine(n)}</span>
       </div>
     </div>`;
@@ -737,10 +745,20 @@ sheetBody.addEventListener('input', (e) => {
   const dr = state.draft;
   if (!dr) return;
   const t = e.target;
-  if (t.dataset.grams != null) {
-    const it = dr.items[+t.dataset.grams];
-    it.grams = Math.max(0, parseFloat(t.value) || 0);
-    $(`[data-dn="${t.dataset.grams}"]`, sheetBody).innerHTML = nutLine(scale(it.per100, it.grams));
+  if (t.dataset.grams != null || t.dataset.serv != null) {
+    // Scanned foods can be set in grams or in servings from the label; each box follows the other.
+    const i = t.dataset.grams ?? t.dataset.serv;
+    const it = dr.items[+i];
+    const value = Math.max(0, parseFloat(t.value) || 0);
+    if (t.dataset.serv != null) {
+      it.grams = value * it.serving_g;
+      $(`[data-grams="${i}"]`, sheetBody).value = Math.round(it.grams);
+    } else {
+      it.grams = value;
+      const serv = $(`[data-serv="${i}"]`, sheetBody);
+      if (serv) serv.value = servingsOf(it);
+    }
+    $(`[data-dn="${i}"]`, sheetBody).innerHTML = nutLine(scale(it.per100, it.grams));
     $('[data-total]', sheetBody).innerHTML = nutLine(draftTotals());
   } else if (t.dataset.name != null) {
     dr.items[+t.dataset.name].name = t.value;
@@ -1534,6 +1552,201 @@ function micToggle() {
 }
 micBtn.addEventListener('click', micToggle);
 
+// ---------- barcode scanner ----------
+// Tap the barcode button and point the camera at a package. The product is looked up on your server (Open Food
+// Facts, then USDA) and comes back as a card to confirm, like a typed message. Browsers with a built-in barcode
+// reader (Chrome on Android) use it; the rest (iPhone, iPad) load the reader in /vendor the first time.
+const SCANNER_LIB = { script: '/vendor/barcode-detector-3.2.5.js', wasm: '/vendor/zxing-wasm-3.1.8/zxing_reader.wasm' };
+const SCAN_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e'];
+const scanBtn = $('#scan');
+const scanner = { el: null, stream: null, detector: null, running: false, last: '', hits: 0, torch: false };
+let detectorReady = null;
+
+function getDetector() {
+  detectorReady ||= (async () => {
+    if ('BarcodeDetector' in window) {
+      try {
+        const have = await BarcodeDetector.getSupportedFormats();
+        const formats = SCAN_FORMATS.filter((f) => have.includes(f));
+        if (formats.includes('ean_13')) return new BarcodeDetector({ formats });
+      } catch {}
+    }
+    await new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = SCANNER_LIB.script;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error("Couldn't load the barcode reader."));
+      document.head.appendChild(s);
+    });
+    const lib = window.BarcodeDetectionAPI;
+    // Served from this server, not a CDN. fireImmediately starts the download while the camera warms up.
+    Promise.resolve(lib.prepareZXingModule({
+      overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? SCANNER_LIB.wasm : prefix + path) },
+      fireImmediately: true,
+    })).catch(() => {});
+    return new lib.BarcodeDetector({ formats: SCAN_FORMATS });
+  })().catch((e) => { detectorReady = null; throw e; });
+  return detectorReady;
+}
+
+const TORCH_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10v4l-3 4v11a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V10L7 6V2Zm4 10v3h2v-3h-2Z"/></svg>';
+
+function openScanner() {
+  if (scanner.el || state.busy) return;
+  const el = document.createElement('div');
+  el.className = 'scanner';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-modal', 'true');
+  el.setAttribute('aria-label', 'Scan a barcode');
+  el.innerHTML = `
+    <video playsinline muted autoplay aria-hidden="true"></video>
+    <div class="scan-frame" aria-hidden="true"><i></i></div>
+    <div class="scan-top">
+      <button type="button" class="scan-round" data-scan="close" aria-label="Close the scanner">✕</button>
+      <button type="button" class="scan-round" data-scan="torch" aria-label="Flashlight" aria-pressed="false" hidden>${TORCH_ICON}</button>
+    </div>
+    <div class="scan-bottom">
+      <p class="scan-hint" role="status">Starting the camera…</p>
+      <form class="scan-manual" novalidate>
+        <input inputmode="numeric" maxlength="20" autocomplete="off" placeholder="Or type the numbers" aria-label="Barcode numbers">
+        <button class="btn primary">Look up</button>
+      </form>
+      <label class="btn scan-photo">Take a photo instead<input type="file" accept="image/*" capture="environment" hidden></label>
+    </div>`;
+  document.body.appendChild(el);
+  scanner.el = el;
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-scan]');
+    if (b?.dataset.scan === 'close') closeScanner();
+    else if (b?.dataset.scan === 'torch') toggleTorch(b);
+  });
+  $('form', el).addEventListener('submit', (e) => {
+    e.preventDefault();
+    const code = $('input', e.currentTarget).value.replace(/\D/g, '');
+    if (code.length < 8 || code.length > 14) return scanHint('Barcodes have 8, 12 or 13 digits. Check the numbers and try again.');
+    closeScanner();
+    lookupBarcode(code);
+  });
+  const photo = $('input[type=file]', el);
+  photo.addEventListener('click', () => { scanner.picking = true; }); // the camera app may hide this page meanwhile
+  photo.addEventListener('change', (e) => { scanner.picking = false; if (e.target.files[0]) scanPhoto(e.target.files[0]); });
+  photo.addEventListener('cancel', () => { scanner.picking = false; });
+  $('[data-scan="close"]', el).focus();
+  startCamera();
+}
+
+function scanHint(text) {
+  const h = scanner.el && $('.scan-hint', scanner.el);
+  if (h) h.textContent = text;
+}
+
+async function startCamera() {
+  const detector = getDetector(); // load the reader while the camera starts
+  detector.catch(() => {});
+  if (!navigator.mediaDevices?.getUserMedia) return scanHint("The camera isn't available here. Take a photo or type the numbers.");
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  } catch (e) {
+    return scanHint(e.name === 'NotAllowedError'
+      ? 'Camera access is off for Morsel. Allow it in your browser settings, or take a photo instead.'
+      : "Couldn't open the camera. Take a photo or type the numbers.");
+  }
+  if (!scanner.el) { stream.getTracks().forEach((t) => t.stop()); return; } // closed while asking
+  scanner.stream = stream;
+  const video = $('video', scanner.el);
+  video.srcObject = stream;
+  video.play().catch(() => {});
+  const track = stream.getVideoTracks()[0];
+  if (track?.getCapabilities?.().torch) $('[data-scan="torch"]', scanner.el).hidden = false;
+  try { scanner.detector = await detector; } catch (e) { return scanHint(`${e.message} Type the numbers instead.`); }
+  if (!scanner.el) return;
+  scanHint('Point the camera at the barcode');
+  scanLoop(video);
+}
+
+// Reads a few frames a second. A code counts once it is read twice in a row, so a blurry misread is ignored.
+async function scanLoop(video) {
+  scanner.running = true;
+  while (scanner.running) {
+    if (video.readyState >= 2 && !document.hidden) {
+      try {
+        const code = (await scanner.detector.detect(video)).map((b) => b.rawValue).find((v) => /^\d{8,14}$/.test(v));
+        if (code) {
+          scanner.hits = code === scanner.last ? scanner.hits + 1 : 1;
+          scanner.last = code;
+          if (scanner.hits >= 2) return scanned(code);
+        }
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+}
+
+async function scanPhoto(file) {
+  scanHint('Reading the photo…');
+  try {
+    const detector = scanner.detector || await getDetector();
+    const found = await detector.detect(await createImageBitmap(file));
+    const code = found.map((b) => b.rawValue).find((v) => /^\d{8,14}$/.test(v));
+    if (code) return scanned(code);
+    scanHint('No barcode in that photo. Try again closer, with the barcode flat and in focus.');
+  } catch {
+    scanHint("Couldn't read that photo. Type the numbers instead.");
+  }
+}
+
+async function toggleTorch(btn) {
+  const track = scanner.stream?.getVideoTracks()[0];
+  if (!track) return;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: !scanner.torch }] });
+    scanner.torch = !scanner.torch;
+    btn.setAttribute('aria-pressed', String(scanner.torch));
+  } catch {}
+}
+
+function scanned(code) {
+  navigator.vibrate?.(30);
+  closeScanner();
+  lookupBarcode(code);
+}
+
+function closeScanner() {
+  if (!scanner.el) return;
+  scanner.running = false;
+  scanner.stream?.getTracks().forEach((t) => t.stop());
+  scanner.el.remove();
+  Object.assign(scanner, { el: null, stream: null, last: '', hits: 0, torch: false, picking: false });
+}
+
+async function lookupBarcode(code) {
+  if (state.busy) return;
+  setBusy(true);
+  const th = thinking('barcode');
+  addMsg({ who: 'me', kind: 'text', text: `Scanned barcode ${code}` }, th);
+  try {
+    const q = state.day && state.day !== state.today ? `?day=${state.day}` : '';
+    const r = await api(`/api/barcode/${encodeURIComponent(code)}${q}`);
+    if (r.found) {
+      updateMsg(th, { kind: 'draft', draft: r.draft });
+    } else {
+      updateMsg(th, { kind: 'text', text: `I couldn't find barcode ${r.code} in Open Food Facts or USDA. Tell me what it is instead, like “a chocolate chip Clif bar”.` });
+      msg.focus();
+    }
+  } catch (e) {
+    updateMsg(th, { kind: 'text', text: e.message, err: true });
+  } finally {
+    setBusy(false);
+  }
+}
+
+scanBtn.addEventListener('click', openScanner);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && scanner.el) closeScanner(); });
+// Don't keep the camera on in the background (taking a photo for the scanner hides the page too: keep it open).
+document.addEventListener('visibilitychange', () => { if (document.hidden && !scanner.picking) closeScanner(); });
+
 // ---------- start ----------
 // Fallback for iOS 26 home-screen apps that still get a short window (see the display-mode rule in style.css,
 // which normally gets the full screen back). A short window already ends above the home indicator, so the
@@ -1571,8 +1784,12 @@ async function boot() {
   localStorage.removeItem('morsel.chat');
   const invite = new URLSearchParams(location.search).get('invite');
   if (invite) history.replaceState(null, '', location.pathname);
+  // Signed in, the server writes your first screen's data into the page (see boot_data in app.py), so it
+  // draws at once. Signed out, or from the offline copy of the page, there is none and we ask for it.
+  let preset = null;
+  try { preset = JSON.parse($('#boot')?.textContent || 'null'); } catch {}
   try {
-    state.auth = await api('/api/auth/status');
+    state.auth = preset?.auth || await api('/api/auth/status');
   } catch (e) {
     view.innerHTML = `<div class="card empty"><b>Not connected</b>${esc(e.message)}</div>`;
     return;
@@ -1582,6 +1799,13 @@ async function boot() {
   if (invite) toast(`You're already signed in as ${user.username}. Sign out first to use the invite.`);
   state.user = user;
   loadChat();
+  if (preset?.day) {
+    Object.assign(state, { data: preset.day, day: preset.day.date, today: preset.day.today,
+      settings: preset.settings, recents: preset.recents || [] });
+    setupMic();
+    setTab('today', { load: false });
+    return;
+  }
   setTab('today');
   loadRecents();
   api('/api/settings').then((s) => { state.settings = s; setupMic(); }).catch(() => {});

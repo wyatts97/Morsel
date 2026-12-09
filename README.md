@@ -50,6 +50,9 @@ account, no subscription and no data leaving your server except anonymous food-d
 - 🗣️ **Talk or type.** A chat-style app: speak into the mic or type, and watch Morsel read, look up and confirm.
 - 🔎 **Real nutrition data.** Generic foods come from USDA FoodData Central and branded foods from Open Food Facts.
   When nothing matches, Morsel uses an AI estimate and labels it clearly.
+- 📷 **Scan barcodes.** Point your camera at a package (or type the numbers, or snap a photo) and Morsel looks
+  it up in Open Food Facts and USDA, starting at one serving from the label. It remembers how much you usually
+  have. The barcode reader runs in your browser and is served by your own server, not a CDN.
 - ✏️ **Fix things by talking.** "Make that 3 eggs", "move it to dinner" and "remove the butter" edit what you
   just logged.
 - 🧠 **Learns your foods.** When you correct a match, Morsel remembers it for next time.
@@ -189,7 +192,7 @@ the bundled Ollama and point Morsel at another server.
 
 ## Install on your phone
 
-The microphone and app install both need **HTTPS**. Put Morsel behind any reverse proxy or tunnel that gives you
+The microphone, the barcode scanner's camera and app install all need **HTTPS**. Put Morsel behind any reverse proxy or tunnel that gives you
 an `https://` address, such as [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/),
 [Tailscale Serve](https://tailscale.com/kb/1312/serve), [Caddy](https://caddyserver.com) or nginx. Morsel listens
 on `127.0.0.1:8787`, so only the proxy on the same machine can reach it.
@@ -332,6 +335,7 @@ Interactive docs are served at `/api/docs`.
 | `POST /api/health` | Health sync (weight and steps) |
 | `GET` / `PUT /api/settings` | Goals (calories, macros, water, weight), units and app icon |
 | `GET /api/search?q=` | Search both food databases |
+| `GET /api/barcode/{code}?day=` | Look up a product barcode (EAN-13, UPC-A, EAN-8, UPC-E). Returns a draft to confirm, or `found: false` |
 | `POST /api/transcribe` | Speech to text |
 | `GET /api/auth/status` · `POST /api/auth/login` · `/logout` · `/register` · `/setup` | Sign in, sign out, sign up with an invite, first-run setup |
 | `GET /api/account` · `POST /api/account/password` | Your account and tokens; change your password |

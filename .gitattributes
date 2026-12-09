@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.png binary
+*.wasm binary
+# Vendored, minified third-party code: keep it byte-for-byte.
+web/vendor/** -text -diff

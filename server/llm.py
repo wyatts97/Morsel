@@ -13,7 +13,7 @@ from datetime import datetime
 
 import httpx
 
-from . import config
+from . import config, net
 
 log = logging.getLogger("morsel.llm")
 
@@ -153,8 +153,8 @@ async def _chat(messages: list[dict], json_mode: bool) -> str:
     headers = {"Authorization": f"Bearer {config.LLM_API_KEY}"} if config.LLM_API_KEY else {}
     url = config.LLM_BASE_URL.rstrip("/") + "/chat/completions"
     try:
-        async with httpx.AsyncClient(timeout=config.LLM_TIMEOUT) as client:
-            r = await client.post(url, json=payload, headers=headers)
+        # Shared, so the connection to the model server stays open between messages.
+        r = await net.client("llm", timeout=config.LLM_TIMEOUT).post(url, json=payload, headers=headers)
     except httpx.HTTPError as e:
         raise LLMError(f"can't reach the AI model at {config.LLM_BASE_URL} ({e.__class__.__name__})") from e
     if r.status_code >= 400:

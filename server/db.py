@@ -476,8 +476,8 @@ def pref_put(uid: int, key: str, data: dict) -> None:
 
 # ---------- food lookup cache (shared: it holds public nutrition data, nothing about anyone) ----------
 
-def cache_get(key: str):
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=CACHE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+def cache_get(key: str, max_age_days: float = CACHE_DAYS):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
     with conn() as c:
         row = c.execute("SELECT data FROM food_cache WHERE key=? AND fetched_at>=?", (key, cutoff)).fetchone()
     return json.loads(row["data"]) if row else None

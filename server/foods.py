@@ -10,7 +10,7 @@ import re
 
 import httpx
 
-from . import config, db
+from . import config, db, net
 from .db import NUTRIENTS
 
 log = logging.getLogger("morsel.foods")
@@ -19,6 +19,12 @@ USER_AGENT = "Morsel/0.1 (self-hosted personal food tracker)"
 USDA_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
 OFF_SEARCH_URL = "https://search.openfoodfacts.org/search"
 OFF_URL = "https://world.openfoodfacts.org/cgi/search.pl"  # legacy fallback
+OFF_PRODUCT_URL = "https://world.openfoodfacts.org/api/v2/product/{code}"
+
+
+def http() -> httpx.AsyncClient:
+    """One client for every nutrition lookup, so its connections stay open between messages."""
+    return net.client("foods", timeout=15, headers={"User-Agent": USER_AGENT})
 
 GENERIC_TYPES = ["Foundation", "SR Legacy", "Survey (FNDDS)"]
 
@@ -90,29 +96,42 @@ async def usda_search(client: httpx.AsyncClient, query: str, data_types: list[st
     r = await client.post(USDA_URL, params={"api_key": config.USDA_API_KEY},
                           json={"query": query, "dataType": data_types, "pageSize": 15})
     r.raise_for_status()
-    out = []
-    for f in r.json().get("foods", []):
-        per: dict[str, float] = {}
-        for n in f.get("foodNutrients", []):
-            nid, val = n.get("nutrientId"), _num(n.get("value"))
-            k = USDA_NUTRIENTS.get(nid)
-            if not k or val is None:
-                continue
-            if k == "kcal" and (n.get("unitName") or "").upper() != "KCAL":
-                continue
-            if k not in per or nid in PREFERRED_IDS:
-                per[k] = val
-        if "kcal" not in per:
-            continue
-        for k in NUTRIENTS:
-            per.setdefault(k, 0.0)
-        out.append({
-            "source": "usda", "id": str(f.get("fdcId")), "name": _tidy(f.get("description", "")),
-            "brand": _tidy(f.get("brandName") or f.get("brandOwner") or "") or None,
-            "dtype": f.get("dataType"), "per100": per,
-        })
+    out = [food for f in r.json().get("foods", []) if (food := _usda_food(f))]
     db.cache_put(key, out)
     return out
+
+
+def _usda_food(f: dict) -> dict | None:
+    """One FoodData Central search result, per 100 g. Branded foods also carry their UPC and serving size."""
+    per: dict[str, float] = {}
+    for n in f.get("foodNutrients", []):
+        nid, val = n.get("nutrientId"), _num(n.get("value"))
+        k = USDA_NUTRIENTS.get(nid)
+        if not k or val is None:
+            continue
+        if k == "kcal" and (n.get("unitName") or "").upper() != "KCAL":
+            continue
+        if k not in per or nid in PREFERRED_IDS:
+            per[k] = val
+    if "kcal" not in per:
+        return None
+    for k in NUTRIENTS:
+        per.setdefault(k, 0.0)
+    food = {
+        "source": "usda", "id": str(f.get("fdcId")), "name": _tidy(f.get("description", "")),
+        "brand": _tidy(f.get("brandName") or f.get("brandOwner") or "") or None,
+        "dtype": f.get("dataType"), "per100": per,
+    }
+    if f.get("gtinUpc"):
+        food["gtin"] = str(f["gtinUpc"])
+    size, unit = _num(f.get("servingSize")), (f.get("servingSizeUnit") or "").lower()
+    if size and unit in ("g", "grm", "ml", "mlt"):
+        # Drinks are given in ml; at about 1 g per ml that is close enough for an amount to start from.
+        short = "ml" if unit.startswith("m") else "g"
+        household = (f.get("householdServingFullText") or "").strip()
+        food["serving_g"] = size
+        food["serving_label"] = f"{household} ({size:g} {short})" if household else f"1 serving ({size:g} {short})"
+    return food
 
 
 async def off_search(client: httpx.AsyncClient, query: str) -> list[dict]:
@@ -134,31 +153,40 @@ async def off_search(client: httpx.AsyncClient, query: str) -> list[dict]:
         })
         r.raise_for_status()
         products = r.json().get("products", [])
-    out = []
-    for p in products:
-        n = p.get("nutriments") or {}
-        kcal = _num(n.get("energy-kcal_100g"))
-        if kcal is None and _num(n.get("energy_100g")) is not None:
-            kcal = _num(n.get("energy_100g")) / 4.184
-        if kcal is None or not p.get("product_name"):
-            continue
-        sodium = _num(n.get("sodium_100g"))
-        per = {
-            "kcal": round(kcal, 1),
-            "protein": _num(n.get("proteins_100g")) or 0.0,
-            "carbs": _num(n.get("carbohydrates_100g")) or 0.0,
-            "fat": _num(n.get("fat_100g")) or 0.0,
-            "fiber": _num(n.get("fiber_100g")) or 0.0,
-            "sugar": _num(n.get("sugars_100g")) or 0.0,
-            "sodium": round(sodium * 1000, 1) if sodium is not None else 0.0,
-        }
-        brands = p.get("brands") or ""
-        brand = (brands[0] if isinstance(brands, list) and brands else str(brands).split(",")[0]).strip()
-        brand = re.sub(r"^[a-z]{2}:", "", brand) or None  # search service returns tags like "xx:Chobani"
-        out.append({"source": "off", "id": str(p.get("code")), "name": p["product_name"].strip(),
-                    "brand": brand, "dtype": "Branded", "per100": per})
+    out = [food for p in products if (food := _off_product(p))]
     db.cache_put(key, out)
     return out
+
+
+def _off_product(p: dict) -> dict | None:
+    """One Open Food Facts product, per 100 g, with its serving size when the label gives one."""
+    n = p.get("nutriments") or {}
+    name = (p.get("product_name") or p.get("product_name_en") or "").strip()
+    kcal = _num(n.get("energy-kcal_100g"))
+    if kcal is None and _num(n.get("energy_100g")) is not None:
+        kcal = _num(n.get("energy_100g")) / 4.184
+    if kcal is None or not name:
+        return None
+    sodium = _num(n.get("sodium_100g"))
+    per = {
+        "kcal": round(kcal, 1),
+        "protein": _num(n.get("proteins_100g")) or 0.0,
+        "carbs": _num(n.get("carbohydrates_100g")) or 0.0,
+        "fat": _num(n.get("fat_100g")) or 0.0,
+        "fiber": _num(n.get("fiber_100g")) or 0.0,
+        "sugar": _num(n.get("sugars_100g")) or 0.0,
+        "sodium": round(sodium * 1000, 1) if sodium is not None else 0.0,
+    }
+    brands = p.get("brands") or ""
+    brand = (brands[0] if isinstance(brands, list) and brands else str(brands).split(",")[0]).strip()
+    brand = re.sub(r"^[a-z]{2}:", "", brand) or None  # search service returns tags like "xx:Chobani"
+    food = {"source": "off", "id": str(p.get("code")), "name": name, "brand": brand, "dtype": "Branded", "per100": per}
+    serving = _num(p.get("serving_quantity"))
+    if serving and 0 < serving <= 5000:
+        label = (p.get("serving_size") or "").strip()
+        food["serving_g"] = serving
+        food["serving_label"] = label if label and any(ch.isdigit() for ch in label) else f"1 serving ({serving:g} g)"
+    return food
 
 
 async def _safe(coro, label: str) -> list[dict]:
@@ -198,7 +226,7 @@ def manual_item(item: dict, kcal: float) -> dict:
 
 def pref_keys(lookup: dict) -> list[str]:
     brand = lookup.get("brand") or ""
-    keys = []
+    keys = [barcode_pref_key(lookup["barcode"])] if lookup.get("barcode") else []
     for text in (f"{brand} {lookup.get('name') or ''}", f"{brand} {lookup.get('search') or ''}"):
         toks = sorted(set(_tokens(text)))
         key = "pref|" + " ".join(toks)
@@ -340,16 +368,172 @@ def _from_pref(item: dict, lookup: dict, pref: dict, query: str, scoring_query: 
 
 
 async def resolve_items(uid: int, items: list[dict]) -> list[dict]:
-    async with httpx.AsyncClient(timeout=12) as client:
-        return list(await asyncio.gather(*(resolve_item(client, uid, it) for it in items)))
+    client = http()
+    return list(await asyncio.gather(*(resolve_item(client, uid, it) for it in items)))
 
 
 async def search(query: str) -> list[dict]:
     """Free-text search across both databases (used when you swap a match by hand)."""
-    async with httpx.AsyncClient(timeout=20) as client:
-        usda, off = await asyncio.gather(
-            _safe(usda_search(client, query, GENERIC_TYPES), "USDA"),
-            _safe(off_search(client, query), "Open Food Facts"),
-        )
+    client = http()
+    usda, off = await asyncio.gather(
+        _safe(usda_search(client, query, GENERIC_TYPES), "USDA"),
+        _safe(off_search(client, query), "Open Food Facts"),
+    )
     ranked = sorted(usda + off, key=lambda c: -_score(query, c))[:15]
     return [{k: c[k] for k in ("source", "id", "name", "brand", "per100")} for c in ranked]
+
+
+# ---------- barcodes ----------
+# A scanned code is looked up in Open Food Facts first (it has most packaged foods, worldwide), then in USDA's
+# branded foods (good for US store brands). The product's serving size from its label is the starting amount.
+
+BARCODE_MISS_DAYS = 2  # a code nobody knew yet is asked again after this, in case it has been added since
+
+
+def _check_digit_ok(code: str) -> bool:
+    """GTIN check digit (EAN-8, UPC-A, EAN-13, GTIN-14): weights 3,1,3,1... from the right, before the last digit."""
+    body, check = code[:-1], int(code[-1])
+    total = sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(reversed(body)))
+    return (10 - total % 10) % 10 == check
+
+
+def upce_to_upca(code: str) -> str | None:
+    """Expand an 8-digit UPC-E (the short code on small US packages) to its 12-digit UPC-A."""
+    if len(code) != 8 or code[0] not in "01":
+        return None
+    ns, d, check = code[0], code[1:7], code[7]
+    last = d[5]
+    if last in "012":
+        body = f"{d[0]}{d[1]}{last}0000{d[2]}{d[3]}{d[4]}"
+    elif last == "3":
+        body = f"{d[0]}{d[1]}{d[2]}00000{d[3]}{d[4]}"
+    elif last == "4":
+        body = f"{d[0]}{d[1]}{d[2]}{d[3]}00000{d[4]}"
+    else:
+        body = f"{d[0]}{d[1]}{d[2]}{d[3]}{d[4]}0000{last}"
+    upca = ns + body + check
+    return upca if _check_digit_ok(upca) else None
+
+
+def barcode_codes(raw: str) -> list[str]:
+    """The codes to look a scanned barcode up by, best first; empty if it isn't a valid product barcode.
+
+    UPC-A (12 digits) is EAN-13 with a leading 0, so both are looked up as 13 digits. An 8-digit code is
+    either EAN-8 or UPC-E; whichever reading has a valid check digit is tried.
+    """
+    code = re.sub(r"\D", "", raw or "")
+    if not code.strip("0"):  # all zeros passes the check digit, but is no product
+        return []
+    if len(code) == 14 and code.startswith("0"):
+        code = code[1:]
+    if len(code) == 12:
+        code = "0" + code
+    if len(code) == 13:
+        return [code] if _check_digit_ok(code) else []
+    if len(code) == 8:
+        out = [code] if _check_digit_ok(code) else []
+        upca = upce_to_upca(code)
+        if upca:
+            out.append("0" + upca)
+        return out
+    return []
+
+
+def barcode_pref_key(code: str) -> str:
+    return f"pref|barcode|{code}"
+
+
+async def off_barcode(client: httpx.AsyncClient, code: str) -> dict | None:
+    r = await client.get(OFF_PRODUCT_URL.format(code=code), timeout=8, params={
+        "fields": "code,product_name,product_name_en,brands,nutriments,serving_size,serving_quantity"})
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    data = r.json()
+    if data.get("status") != 1 or not data.get("product"):
+        return None
+    product = {**data["product"], "code": data["product"].get("code") or code}
+    return _off_product(product)
+
+
+async def usda_barcode(client: httpx.AsyncClient, code: str) -> dict | None:
+    # FoodData Central's search also matches the UPC. Its codes are 12, 13 or 14 digits, so compare them
+    # without leading zeros.
+    want = code.lstrip("0")
+    query = code[1:] if len(code) == 13 and code.startswith("0") else code  # US codes are stored as UPC-A
+    for food in await usda_search(client, query, ["Branded"]):
+        if food.get("gtin") and food["gtin"].lstrip("0") == want:
+            return food
+    return None
+
+
+async def barcode_product(code: str) -> dict | None:
+    """The product with this (normalized) barcode, or None if neither database has it. Cached, misses too."""
+    key = f"barcode|{code}"
+    cached = db.cache_get(key)
+    if cached is not None and (cached.get("product") or db.cache_get(key, max_age_days=BARCODE_MISS_DAYS)):
+        return cached.get("product")
+    client = http()
+    product = await _safe_one(off_barcode(client, code), "Open Food Facts barcode")
+    if product is None:
+        product = await _safe_one(usda_barcode(client, code), "USDA barcode")
+    db.cache_put(key, {"product": product})
+    return product
+
+
+async def _safe_one(coro, label: str):
+    try:
+        return await coro
+    except Exception as e:  # network errors, rate limits, bad JSON: try the next source
+        log.warning("%s lookup failed: %s", label, e)
+        return None
+
+
+async def resolve_barcode(uid: int, raw: str) -> tuple[str, dict | None]:
+    """(the code, a draft row like resolve_item's) for a scanned barcode; the row is None if no one knows it.
+
+    Raises ValueError if it isn't a product barcode.
+    """
+    codes = barcode_codes(raw)
+    if not codes:
+        raise ValueError("not a product barcode")
+    product = None
+    for code in codes:
+        product = await barcode_product(code)
+        if product:
+            break
+    else:
+        code = codes[0]
+    if not product:
+        return code, None
+
+    name, brand = product["name"], product.get("brand")
+    if brand and brand.lower() not in name.lower() and len(brand) + len(name) < 60:
+        name = f"{brand} {name}"
+    serving_g = product.get("serving_g")
+    grams, quantity = (serving_g, product.get("serving_label")) if serving_g else (100.0, None)
+    lookup = {"name": name, "search": product["name"], "brand": brand, "barcode": code}
+
+    # The amount you logged last time you scanned it.
+    pref = db.pref_get(uid, barcode_pref_key(code))
+    remembered = bool(pref and pref["match"]["id"] == product["id"] and pref.get("grams"))
+    if remembered:
+        grams, quantity = float(pref["grams"]), pref.get("quantity") or quantity
+    per100 = product["per100"]
+    match = {k: product.get(k) for k in ("source", "id", "name", "brand", "per100")}
+    return code, {
+        "name": name,
+        "quantity": quantity,
+        "grams": round(grams, 1),
+        "source": product["source"],
+        "source_id": product["id"],
+        "matched_name": product["name"] + (f" · {brand}" if brand else ""),
+        "per100": per100,
+        "nutrients": db.scale(per100, grams),
+        "estimated": False,
+        "warn": False,
+        "candidates": [match],
+        "lookup": lookup,
+        "remembered": remembered,
+        "serving_g": serving_g,
+    }
