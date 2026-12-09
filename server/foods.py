@@ -285,13 +285,15 @@ async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
         return _from_pref(item, lookup, pref, query, scoring_query, user_kcal)
 
     if item.get("branded"):
-        # Ask both branded sources at once instead of waiting on one before trying the other.
-        off, usda_branded = await asyncio.gather(
-            _safe(off_search(client, scoring_query), "Open Food Facts"),
-            _safe(usda_search(client, scoring_query, ["Branded"]), "USDA branded"),
-        )
-        cands = off or usda_branded
-    if not cands:
+        # Ask both branded sources at once instead of waiting on one before trying the other. The generic
+        # search runs alongside too, so a brand neither knows (a local restaurant, say) costs no second wait.
+        # Not with USDA's shared DEMO_KEY, whose small hourly allowance that extra request would eat into.
+        lookups = [_safe(off_search(client, scoring_query), "Open Food Facts"),
+                   _safe(usda_search(client, scoring_query, ["Branded"]), "USDA branded")]
+        if config.USDA_API_KEY != "DEMO_KEY":
+            lookups.append(_safe(usda_search(client, query, GENERIC_TYPES), "USDA"))
+        cands = next((found for found in await asyncio.gather(*lookups) if found), [])
+    if not cands:  # cached by now if it ran above, so no second request
         cands = await _safe(usda_search(client, query, GENERIC_TYPES), "USDA")
     if not cands:
         cands = await _safe(off_search(client, query), "Open Food Facts")

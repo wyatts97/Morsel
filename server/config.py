@@ -47,6 +47,9 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "90"))
 # Extra JSON merged into every chat request, e.g. {"think": false} or provider-specific options.
 LLM_EXTRA_BODY = json.loads(os.getenv("LLM_EXTRA_BODY", "{}") or "{}")
+# Give the model the exact JSON shape to reply in (structured outputs). Servers that don't support it are
+# detected and get plain JSON mode instead; set 0 to always use plain JSON mode.
+LLM_JSON_SCHEMA = os.getenv("LLM_JSON_SCHEMA", "1") != "0"
 
 # Free key from https://fdc.nal.usda.gov/api-key-signup (DEMO_KEY is heavily rate limited).
 USDA_API_KEY = os.getenv("USDA_API_KEY", "DEMO_KEY")

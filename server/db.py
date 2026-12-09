@@ -5,6 +5,7 @@ on it, so one account can never see or change another's entries, even by guessin
 """
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
@@ -172,22 +173,51 @@ MIGRATIONS = [
 ]
 
 
-@contextmanager
-def conn():
+_local = threading.local()
+
+
+def _connect() -> sqlite3.Connection:
     c = sqlite3.connect(config.DB_PATH, timeout=10)
     c.row_factory = sqlite3.Row
+    # With WAL, NORMAL only skips a disk flush per commit: a power cut can lose the last moment, never corrupt
+    # the database. It makes every write noticeably faster, most of all on an SD card or a slow disk.
+    c.execute("PRAGMA synchronous=NORMAL")
+    return c
+
+
+@contextmanager
+def conn():
+    """This thread's connection, opened once and kept: opening one per query costs more than most queries do.
+
+    The outermost `with conn()` on a thread commits when it ends (or rolls back on an error), so a block that
+    calls other functions here stays one transaction.
+    """
+    c = getattr(_local, "conn", None)
+    if c is None:
+        c = _local.conn = _connect()
+    depth = getattr(_local, "depth", 0)
+    _local.depth = depth + 1
     try:
         yield c
-        c.commit()
+        if depth == 0:
+            c.commit()
+    except BaseException:
+        if depth == 0:
+            c.rollback()
+        raise
     finally:
-        c.close()
+        _local.depth = depth
 
 
 def init() -> None:
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with conn() as c:
+    # A connection of its own, closed before the migrations change the schema.
+    c = sqlite3.connect(config.DB_PATH, timeout=10)
+    try:
         c.execute("PRAGMA journal_mode=WAL")
         version = c.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        c.close()
     for n, sql in enumerate(MIGRATIONS[version:], start=version + 1):
         # One transaction per migration, so a failure leaves the database as it was.
         c = sqlite3.connect(config.DB_PATH, timeout=10, isolation_level=None)
@@ -490,6 +520,13 @@ def cache_put(key: str, data) -> None:
             " ON CONFLICT(key) DO UPDATE SET data=excluded.data, fetched_at=datetime('now')",
             (key, json.dumps(data)),
         )
+
+
+def prune_cache() -> int:
+    """Drop lookups too old to be used any more (cache_get ignores them), so the table doesn't grow forever."""
+    with conn() as c:
+        return c.execute("DELETE FROM food_cache WHERE fetched_at < datetime('now', ?)",
+                         (f"-{CACHE_DAYS} days",)).rowcount
 
 
 # ---------- accounts ----------

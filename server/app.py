@@ -10,6 +10,7 @@ from typing import Awaitable, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -38,9 +39,27 @@ if config.APP_TOKEN and len(config.APP_TOKEN) < MIN_TOKEN_LEN and not config.ALL
         "(For local testing only, ALLOW_INSECURE=1 skips this check.)"
     )
 
+class Compress:
+    """Gzip for app.js, the barcode reader and larger API replies (a third of the size or less on the wire).
+    Progress updates are never compressed: a compressor holds text back until it has enough, and they have to
+    arrive as they happen. (Newer Starlette knows this by itself; older versions don't.)"""
+
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1000)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/api/message/stream":
+            return await self.app(scope, receive, send)
+        return await self.gzip(scope, receive, send)
+
+
 app = FastAPI(title="Morsel", docs_url="/api/docs", openapi_url="/api/openapi.json")
+app.add_middleware(Compress)
 db.init()
 db.prune_sessions()
+if pruned := db.prune_cache():
+    log.info("Cleared %d old food lookups from the cache", pruned)
 auth.setup_code()  # logs the setup code if no account exists yet
 voice.preload()
 

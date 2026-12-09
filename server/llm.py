@@ -144,10 +144,60 @@ FEWSHOT = [
 # Fixed time for the examples, so the cached prompt prefix is identical on every request.
 EXAMPLE_TIME = "Monday 2026-01-05 08:10"
 
+# The shape of parse()'s reply, as a JSON schema. Servers that support it (Ollama, LM Studio, llama.cpp, OpenAI)
+# then only let the model write JSON of this shape, so a small model can't wander off into broken or half-made
+# JSON. Only "intent", "day_offset" and "meal" are required; the rest appear when they apply, as in SYSTEM.
+_STR = {"type": ["string", "null"]}
+_NUM = {"type": ["number", "null"]}
+_MEAL = {"enum": [*MEALS, None]}
 
-async def _chat(messages: list[dict], json_mode: bool) -> str:
+
+def _obj(props: dict, required: list[str] | None = None, nullable: bool = False) -> dict:
+    o = {"type": "object", "properties": props, "required": required if required is not None else list(props),
+         "additionalProperties": False}
+    return {"anyOf": [o, {"type": "null"}]} if nullable else o
+
+
+PARSE_SCHEMA = _obj({
+    "intent": {"enum": list(INTENTS)},
+    "day_offset": {"type": "integer"},
+    "meal": _MEAL,
+    "items": {"type": "array", "maxItems": 20, "items": _obj({
+        "name": {"type": "string"},
+        "search": {"type": "string"},
+        "branded": {"type": "boolean"},
+        "brand": _STR,
+        "quantity": _STR,
+        "grams": {"type": "number"},
+        "estimate": _obj({k: {"type": "number"} for k in ("kcal", "protein", "carbs", "fat")}),
+        "kcal": _NUM,
+    }, required=["name", "search", "branded", "brand", "quantity", "grams", "estimate"])},
+    "water": _obj({"amount": {"type": "number"}, "unit": {"enum": [*WATER_ML]}}, nullable=True),
+    "weight": _obj({"value": {"type": "number"}, "unit": {"enum": ["lb", "kg"]}}, nullable=True),
+    "repeat": _obj({"from_day_offset": {"type": "integer"}, "meal": _MEAL}, nullable=True),
+    "edit": _obj({"item": _STR, "grams": _NUM, "quantity": _STR, "meal": _MEAL, "remove": {"type": "boolean"}},
+                 nullable=True),
+}, required=["intent", "day_offset", "meal"])
+
+# Longest replies allowed. A 20-food meal is about 1,200 tokens of JSON; the cap only stops a model that
+# loops, which would otherwise run until LLM_TIMEOUT. LLM_EXTRA_BODY can raise it (say, for a thinking model).
+PARSE_MAX_TOKENS = 1500
+ANSWER_MAX_TOKENS = 400
+
+# Set to False the first time the server turns the schema down, then plain JSON mode is used from then on.
+_schema_supported = config.LLM_JSON_SCHEMA
+
+
+async def _chat(messages: list[dict], schema: dict | None = None, json_mode: bool = False,
+                max_tokens: int | None = None) -> str:
+    global _schema_supported
     payload = {"model": config.LLM_MODEL, "messages": messages, "temperature": 0.1, "stream": False}
-    if json_mode:
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+    use_schema = bool(schema) and _schema_supported
+    if use_schema:
+        payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+    elif schema or json_mode:
         payload["response_format"] = {"type": "json_object"}
     payload.update(config.LLM_EXTRA_BODY)
     headers = {"Authorization": f"Bearer {config.LLM_API_KEY}"} if config.LLM_API_KEY else {}
@@ -157,6 +207,11 @@ async def _chat(messages: list[dict], json_mode: bool) -> str:
         r = await net.client("llm", timeout=config.LLM_TIMEOUT).post(url, json=payload, headers=headers)
     except httpx.HTTPError as e:
         raise LLMError(f"can't reach the AI model at {config.LLM_BASE_URL} ({e.__class__.__name__})") from e
+    if use_schema and r.status_code in (400, 422, 501) and re.search(r"response_format|schema", r.text, re.I):
+        # An older or simpler server that doesn't take a schema: ask for plain JSON instead, now and from now on.
+        log.info("The AI server didn't accept a JSON schema (%s); using plain JSON mode", r.status_code)
+        _schema_supported = False
+        return await _chat(messages, json_mode=True, max_tokens=max_tokens)
     if r.status_code >= 400:
         raise LLMError(f"AI model server returned {r.status_code}: {r.text[:300]}")
     try:
@@ -294,7 +349,8 @@ async def parse(text: str, now: datetime, default_unit: str = "lb", recent: list
         messages.append({"role": "user", "content": f"[{EXAMPLE_TIME}] {user}"})
         messages.append({"role": "assistant", "content": _compact(assistant)})
     messages.append({"role": "user", "content": f"[{now.strftime('%A %Y-%m-%d %H:%M')}] {recent_line(recent)}{text}"})
-    return normalize(_extract_json(await _chat(messages, json_mode=True)), default_unit)
+    reply = await _chat(messages, schema=PARSE_SCHEMA, max_tokens=PARSE_MAX_TOKENS)
+    return normalize(_extract_json(reply), default_unit)
 
 
 async def warm_up(default_unit: str = "lb") -> None:
@@ -386,7 +442,7 @@ async def answer(question: str, context: dict) -> str:
             + _compact(context))},
         {"role": "user", "content": question},
     ]
-    return (await _chat(messages, json_mode=False)) or "Sorry, I couldn't come up with an answer."
+    return (await _chat(messages, max_tokens=ANSWER_MAX_TOKENS)) or "Sorry, I couldn't come up with an answer."
 
 
 # ---------- mock mode: rough rule-based parsing so the app can be tried without a model ----------
