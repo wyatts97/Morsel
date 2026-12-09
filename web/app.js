@@ -673,18 +673,35 @@ async function restoreEntry(e) {
 
 // ---------- edit a draft in full (names, other matches, amounts, meal) ----------
 function openSheet(html) {
+  const wasOpen = !sheet.hidden;
   sheetBody.innerHTML = html;
+  $('h3', sheetBody)?.setAttribute('id', 'sheet-title'); // the dialog's name for screen readers
   sheet.hidden = false;
+  if (!wasOpen) { holdPage(true); sheetBody.focus({ preventScroll: true }); }
 }
 function closeSheet() {
+  const wasOpen = !sheet.hidden;
   sheet.hidden = true;
   sheetBody.innerHTML = '';
+  if (wasOpen) holdPage(false);
   const m = state.draftMsg;
   state.draft = null;
   state.draftMsg = null;
   if (m) { saveChat(); renderChat(); } // keep edits made in the sheet on the chat card
 }
 sheet.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeSheet(); });
+
+// While the sheet or the scanner is open, the page behind it is inert: Tab and screen readers stay inside.
+// Closing puts focus back on what opened it, so keyboard and VoiceOver users keep their place. (Not into a
+// text box: on a phone that would pop the keyboard up.)
+let modalOpener = null;
+function holdPage(on) {
+  for (const el of [view, $('#dock')]) el.inert = on;
+  if (on) { modalOpener = document.activeElement; return; }
+  const o = modalOpener;
+  modalOpener = null;
+  if (o?.isConnected && o !== document.body && !o.matches('input, textarea, select')) o.focus({ preventScroll: true });
+}
 
 function openDraft(m) {
   state.draftMsg = m;
@@ -802,8 +819,8 @@ function openEntrySheet(id) {
     <h3>${esc(e.name)}</h3>
     <div class="sub">${esc(e.matched_name || '')}${e.source ? ' · ' + (SOURCE_LABEL[e.source] || esc(e.source)) : ''}</div>
     <div class="grid2">
-      <div class="field"><label>${e.source === 'manual' ? 'Calories' : 'Amount (g)'}</label><input type="number" inputmode="decimal" min="1" id="eg" value="${Math.round(e.grams)}"></div>
-      <div class="field"><label>Meal</label><select id="em">${MEALS.map((m) => `<option value="${m}" ${m === e.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
+      <div class="field"><label for="eg">${e.source === 'manual' ? 'Calories' : 'Amount (g)'}</label><input type="number" inputmode="decimal" min="1" id="eg" value="${Math.round(e.grams)}"></div>
+      <div class="field"><label for="em">Meal</label><select id="em">${MEALS.map((m) => `<option value="${m}" ${m === e.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
     </div>
     <div class="dtotal"><span class="muted">Nutrition</span><span id="en">${nutLine(n)}</span></div>
     <div class="row"><button class="btn danger" id="edel">Delete</button><button class="btn primary" id="esave">Save</button></div>`);
@@ -967,12 +984,25 @@ function renderSettings() {
       ${connectSection()}
       ${devicesSection()}
       ${peopleSection()}
+      <h2>Theme</h2>
+      <section class="card">
+        <div class="themepick" role="radiogroup" aria-label="Theme">
+          ${Object.entries(THEMES).map(([v, t]) => `
+            <label class="tpick"><input type="radio" name="theme" value="${v}" ${s.theme === v ? 'checked' : ''}>
+              <span class="swatch" style="--l:${t.light[0]};--la:${t.light[1]};--d:${t.dark[0]};--da:${t.dark[1]}"></span>${t.label}</label>`).join('')}
+        </div>
+        <div class="seg" role="radiogroup" aria-label="Appearance">
+          ${[['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(([v, label]) => `
+            <label><input type="radio" name="appearance" value="${v}" ${s.appearance === v ? 'checked' : ''}>${label}</label>`).join('')}
+        </div>
+        <p class="steps-intro" style="margin-top:10px">Auto follows your phone's light or dark setting.</p>
+      </section>
       <h2>App icon</h2>
       <section class="card">
         <div class="iconpick" role="radiogroup" aria-label="App icon">
-          ${[['light', 'Forest', '/icon-192.png'], ['dark', 'Dark', '/icon-dark-192.png']].map(([v, label, src]) => `
+          ${ICONS.map(([v, label]) => `
             <label class="ipick"><input type="radio" name="appicon" value="${v}" ${(s.app_icon || 'light') === v ? 'checked' : ''}>
-              <img src="${src}" alt="" width="64" height="64">${label}</label>`).join('')}
+              <img src="/icon${iconSuffix(v)}-192.png" alt="" width="56" height="56">${label}</label>`).join('')}
         </div>
         <p class="steps-intro">Your phone keeps the icon it was installed with. To switch it:</p>
         <ol class="steps">
@@ -995,12 +1025,27 @@ function renderSettings() {
       <label class="toggle" style="margin-top:0"><input type="checkbox" id="speak" ${speakEnabled() ? 'checked' : ''}> Read replies aloud after I talk</label>
     </section>`;
   $('#speak').addEventListener('change', (e) => localStorage.setItem('morsel.speak', e.target.checked ? '1' : '0'));
-  view.querySelectorAll('input[name=appicon]').forEach((r) => r.addEventListener('change', async () => {
+  const setIcon = async (icon) => {
     try {
-      state.settings = await api('/api/settings', { method: 'PUT', body: { app_icon: r.value } });
-      setIconLinks(r.value);
-      toast(`App icon set to ${r.value === 'dark' ? 'Dark' : 'Forest'}. Reinstall Morsel to see it on your home screen.`);
-    } catch (err) { toast(err.message, true); renderSettings(); }
+      state.settings = await api('/api/settings', { method: 'PUT', body: { app_icon: icon } });
+      applyLook(state.settings);
+      toast(`App icon set to ${iconLabel(icon)}. Reinstall Morsel to see it on your home screen.`);
+    } catch (err) { toast(err.message, true); }
+    if (state.tab === 'settings') renderSettings(); // the toast's button can be tapped from another tab
+  };
+  view.querySelectorAll('input[name=appicon]').forEach((r) => r.addEventListener('change', () => setIcon(r.value)));
+  // A new theme or appearance shows at once and is saved behind it; if saving fails, it goes back.
+  view.querySelectorAll('input[name=theme], input[name=appearance]').forEach((r) => r.addEventListener('change', async () => {
+    const before = state.settings;
+    const change = { [r.name]: r.value };
+    applyLook({ ...before, ...change });
+    try {
+      state.settings = await api('/api/settings', { method: 'PUT', body: change });
+    } catch (err) { applyLook(before); toast(err.message, true); renderSettings(); return; }
+    const t = THEMES[state.settings.theme];
+    if (r.name === 'theme' && t.icon !== state.settings.app_icon) {
+      toast(`Theme set to ${t.label}.`, false, { label: `Use ${t.label} icon`, run: () => setIcon(t.icon) });
+    }
   }));
   // Switching the water unit converts the goal shown, so 64 oz becomes 1893 ml rather than 64 ml.
   const wu = $('#water_unit');
@@ -1317,12 +1362,43 @@ function openPerson(u) {
   });
 }
 
-// Point this page's home-screen icon links at the chosen icon now, so Add to Home Screen picks it up even
-// before a reload (the server also writes them into the page from the saved setting).
-function setIconLinks(icon) {
-  const dark = icon === 'dark';
-  $('link[rel=apple-touch-icon]').href = dark ? '/apple-touch-icon-dark.png' : '/apple-touch-icon.png';
-  $('link[rel=manifest]').href = `/manifest.webmanifest?icon=${dark ? 'dark' : 'light'}`;
+// ---------- theme and app icon ----------
+// Swatch colours: each theme's page colour and accent, [light] and [dark]. The full palettes are in
+// style.css; these also colour the status bar (as THEME_BG does in app.py).
+const THEMES = {
+  matcha: { label: 'Matcha', icon: 'light', light: ['#f3f5f1', '#437f17'], dark: ['#0e110f', '#b6f36a'] },
+  oat: { label: 'Oat', icon: 'oat', light: ['#f6f0e4', '#9a5f2e'], dark: ['#1a1612', '#e3b77f'] },
+  lavender: { label: 'Lavender', icon: 'lavender', light: ['#f5f3fb', '#6e4fd0'], dark: ['#13111a', '#c4b0ff'] },
+  apricot: { label: 'Apricot', icon: 'apricot', light: ['#fbf4ee', '#c4541a'], dark: ['#17110d', '#ffa66b'] },
+};
+const ICONS = [['light', 'Matcha'], ['dark', 'Dark'], ['oat', 'Oat'], ['lavender', 'Lavender'], ['apricot', 'Apricot']];
+const iconSuffix = (icon) => (icon && icon !== 'light' ? `-${icon}` : '');
+const iconLabel = (icon) => (ICONS.find(([v]) => v === icon) || ICONS[0])[1];
+
+// Show a theme, appearance and icon now. The server writes all of this into the page from your saved
+// settings, so this is only for changes made here, and the offline copy of the page (see boot).
+function applyLook(s) {
+  const theme = THEMES[s?.theme] ? s.theme : 'matcha';
+  const mode = ['light', 'dark'].includes(s?.appearance) ? s.appearance : 'auto';
+  const icon = ICONS.some(([v]) => v === s?.app_icon) ? s.app_icon : 'light';
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  root.dataset.mode = mode;
+  // The status bar colour: one fixed colour, or one for each phone setting on Auto.
+  document.querySelectorAll('meta[name=theme-color]').forEach((m) => m.remove());
+  const t = THEMES[theme];
+  const metas = mode === 'auto' ? [[t.light[0], 'light'], [t.dark[0], 'dark']] : [[t[mode][0]]];
+  for (const [color, scheme] of metas) {
+    const m = document.createElement('meta');
+    m.name = 'theme-color';
+    m.content = color;
+    if (scheme) m.media = `(prefers-color-scheme: ${scheme})`;
+    document.head.prepend(m);
+  }
+  // Home-screen icon links, so Add to Home Screen picks up a new icon without a reload.
+  $('link[rel=apple-touch-icon]').href = `/apple-touch-icon${iconSuffix(icon)}.png`;
+  $('link[rel=manifest]').href = `/manifest.webmanifest?icon=${icon}&theme=${theme}&mode=${mode}`;
+  localStorage.setItem('morsel.look', JSON.stringify({ theme, appearance: mode, app_icon: icon }));
 }
 
 // ---------- sign in, sign up, first-run setup ----------
@@ -1615,6 +1691,7 @@ function openScanner() {
     </div>`;
   document.body.appendChild(el);
   scanner.el = el;
+  holdPage(true);
   el.addEventListener('click', (e) => {
     const b = e.target.closest('[data-scan]');
     if (b?.dataset.scan === 'close') closeScanner();
@@ -1718,6 +1795,7 @@ function closeScanner() {
   scanner.running = false;
   scanner.stream?.getTracks().forEach((t) => t.stop());
   scanner.el.remove();
+  holdPage(false);
   Object.assign(scanner, { el: null, stream: null, last: '', hits: 0, torch: false, picking: false });
 }
 
@@ -1743,7 +1821,11 @@ async function lookupBarcode(code) {
 }
 
 scanBtn.addEventListener('click', openScanner);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && scanner.el) closeScanner(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (scanner.el) closeScanner();
+  else if (!sheet.hidden) closeSheet();
+});
 // Don't keep the camera on in the background (taking a photo for the scanner hides the page too: keep it open).
 document.addEventListener('visibilitychange', () => { if (document.hidden && !scanner.picking) closeScanner(); });
 
@@ -1788,9 +1870,13 @@ async function boot() {
   // draws at once. Signed out, or from the offline copy of the page, there is none and we ask for it.
   let preset = null;
   try { preset = JSON.parse($('#boot')?.textContent || 'null'); } catch {}
+  if (preset?.settings) localStorage.setItem('morsel.look', JSON.stringify(
+    { theme: preset.settings.theme, appearance: preset.settings.appearance, app_icon: preset.settings.app_icon }));
   try {
     state.auth = preset?.auth || await api('/api/auth/status');
   } catch (e) {
+    // The offline copy of the page is the signed-out one, in Matcha: use the look this phone last had.
+    try { const look = JSON.parse(localStorage.getItem('morsel.look')); if (look) applyLook(look); } catch {}
     view.innerHTML = `<div class="card empty"><b>Not connected</b>${esc(e.message)}</div>`;
     return;
   }

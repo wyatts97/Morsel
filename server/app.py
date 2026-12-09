@@ -167,6 +167,9 @@ class HealthIn(BaseModel):
     active_kcal: Optional[float] = Field(None, ge=0)
 
 
+APP_ICONS = ("light", "dark", "oat", "lavender", "apricot")
+
+
 class SettingsIn(BaseModel):
     kcal_goal: Optional[float] = Field(None, gt=0, lt=20000)
     protein_goal: Optional[float] = Field(None, ge=0, lt=2000)
@@ -174,7 +177,9 @@ class SettingsIn(BaseModel):
     fat_goal: Optional[float] = Field(None, ge=0, lt=2000)
     weight_unit: Optional[Literal["lb", "kg"]] = None
     weight_goal: Optional[float] = Field(None, ge=0, lt=1500)
-    app_icon: Optional[Literal["light", "dark"]] = None
+    app_icon: Optional[Literal["light", "dark", "oat", "lavender", "apricot"]] = None
+    theme: Optional[Literal["matcha", "oat", "lavender", "apricot"]] = None
+    appearance: Optional[Literal["auto", "light", "dark"]] = None
     water_goal: Optional[float] = Field(None, gt=0, lt=20000)  # ml
     water_unit: Optional[Literal["oz", "ml"]] = None
 
@@ -873,6 +878,30 @@ def asset_version() -> str:
     return _asset_version[1]
 
 
+# Each theme's page colour (dark, light), for the browser's status bar and the install manifest. They match
+# --bg-rgb for the theme in style.css (tests/test_themes.py checks that).
+THEME_BG = {
+    "matcha": ("#0e110f", "#f3f5f1"),
+    "oat": ("#1a1612", "#f6f0e4"),
+    "lavender": ("#13111a", "#f5f3fb"),
+    "apricot": ("#17110d", "#fbf4ee"),
+}
+
+
+def icon_suffix(icon: str) -> str:
+    """The file-name part of an app icon: "light" (Matcha) is the plain icon-192.png, others icon-oat-192.png."""
+    return f"-{icon}" if icon in APP_ICONS and icon != "light" else ""
+
+
+def theme_meta(theme: str, appearance: str) -> str:
+    """<meta name="theme-color"> tags for the page: one fixed colour, or one per phone setting on Auto."""
+    dark, light = THEME_BG.get(theme, THEME_BG["matcha"])
+    if appearance in ("light", "dark"):
+        return f'<meta name="theme-color" content="{light if appearance == "light" else dark}">'
+    return (f'<meta name="theme-color" content="{light}" media="(prefers-color-scheme: light)">\n'
+            f'  <meta name="theme-color" content="{dark}" media="(prefers-color-scheme: dark)">')
+
+
 def boot_data(user: dict) -> dict:
     """Everything the app needs to show its first screen, written into the page so it can draw straight away
     instead of asking for it piece by piece (each a round trip through the tunnel)."""
@@ -898,11 +927,17 @@ def index(request: Request):
     # Signed out, there is nothing to put in: the app asks /api/auth/status itself. That is also what the
     # service worker's offline copy of the page gets, so offline it says "not connected", not "sign in".
     data = boot_data(user) if user else None
-    icon = data["settings"].get("app_icon", "light") if data else "light"
+    s = data["settings"] if data else db.DEFAULT_SETTINGS
+    icon = s["app_icon"] if s["app_icon"] in APP_ICONS else "light"
+    theme = s["theme"] if s["theme"] in THEME_BG else "matcha"
+    appearance = s["appearance"] if s["appearance"] in ("light", "dark") else "auto"
     # "<" is escaped so nothing in the data (a food's name, say) can end the <script> it sits in.
     boot = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
+    # The theme goes on <html> here rather than from app.js, so the first frame is already in your colours.
     html = ((WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__V__", asset_version())
-            .replace("__ICON_SUFFIX__", "-dark" if icon == "dark" else "").replace("__ICON__", icon)
+            .replace("__THEME__", theme).replace("__MODE__", appearance)
+            .replace("__THEME_META__", theme_meta(theme, appearance))
+            .replace("__ICON_SUFFIX__", icon_suffix(icon)).replace("__ICON__", icon)
             .replace("__BOOT__", boot))  # last, so the other placeholders are never looked for in your data
     # The page holds your data now, so it is never stored on the way (the service worker doesn't keep it either).
     response = HTMLResponse(html, headers={"Cache-Control": "no-store"})
@@ -917,13 +952,15 @@ def widget_script():
 
 
 @app.get("/manifest.webmanifest", include_in_schema=False)
-def manifest(icon: str = "light"):
-    # Android and desktop installs take their icon from here. Browsers fetch the manifest without cookies,
-    # so the page passes the signed-in person's App icon setting along as ?icon=.
+def manifest(icon: str = "light", theme: str = "matcha", mode: str = "auto"):
+    # Android and desktop installs take their icon and splash colour from here. Browsers fetch the manifest
+    # without cookies, so the page passes the signed-in person's settings along as ?icon=&theme=&mode=.
     data = json.loads((WEB_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
-    if icon == "dark":
-        for icon in data.get("icons", []):
-            icon["src"] = icon["src"].replace("/icon-", "/icon-dark-")
+    suffix = icon_suffix(icon)
+    for i in data.get("icons", []):
+        i["src"] = i["src"].replace("/icon-", f"/icon{suffix}-")
+    dark, light = THEME_BG.get(theme, THEME_BG["matcha"])
+    data["background_color"] = data["theme_color"] = light if mode == "light" else dark
     return Response(json.dumps(data), media_type="application/manifest+json")
 
 

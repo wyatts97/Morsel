@@ -51,10 +51,8 @@
   - show a placeholder layout instead of "Loading…" on the Weight and Settings tabs
 - **Pinned favourites:** let people pin foods to the "log again" row (`renderRecents`), which shows only recent
   foods today.
-- **Accessibility pass:**
-  - focus moving into and out of the bottom sheet and the scanner
-  - tap-target sizes
-  - colour contrast in light mode
+- **VoiceOver run-through on a phone:** the accessibility pass below was checked in a desktop browser. Go through
+  logging, editing an entry and scanning with VoiceOver on an iPhone, listening for unclear labels.
 
 ## Smaller speed items
 
@@ -82,3 +80,10 @@
   - AI reply cap and JSON schema
   - gzip compression
   - food cache cleanup
+- **Themes:** Matcha, Oat, Lavender and Apricot, each light, dark or Auto, with matching app icons.
+- **Accessibility pass:**
+  - WCAG AA text contrast on every screen in all eight theme and mode combinations (`tests/test_themes.py`
+    checks the palettes)
+  - 44 px tap targets
+  - the sheet and scanner lock the page behind them, close with Escape, and hand focus back
+  - linked form labels, visible focus in text boxes, toasts announced to screen readers

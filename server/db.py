@@ -26,7 +26,9 @@ DEFAULT_SETTINGS = {
     "fat_goal": 70,
     "weight_unit": "lb",
     "weight_goal": None,
-    "app_icon": "light",  # the home-screen icon: "light" (forest green) or "dark"
+    "app_icon": "light",  # the home-screen icon: "light" (Matcha), "dark", "oat", "lavender" or "apricot"
+    "theme": "matcha",    # the app's colours: "matcha", "oat", "lavender" or "apricot"
+    "appearance": "auto", # "auto" follows the phone's light/dark setting; or always "light" / "dark"
     "water_goal": 1893,   # ml a day (64 fl oz)
     "water_unit": "oz",   # how water is shown: "oz" or "ml"
 }

@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero.png" alt="Morsel, a super simple calorie counter: the Today screen showing calories left, macros and meals, with a floating message box and tab bar" width="100%">
+  <img src="docs/hero.png" alt="Morsel, a super simple calorie counter: the Today screen showing calories left, macros, water and meals, in the dark Matcha theme with the Oat, Lavender and Apricot themes stacked behind it, beside the small and medium home-screen widgets" width="100%">
 </p>
 
 ---
@@ -61,8 +61,9 @@ account, no subscription and no data leaving your server except anonymous food-d
 - 💧 **Water tracking.** Say "16 oz of water" or tap +8 / +16 / +24 oz, and watch a daily water goal fill up,
   in fl oz or ml.
 - ⚖️ **Weight tracking.** Log weigh-ins by voice, see a 7-day trend line, and sync from Apple Health.
-- 📱 **Installable app.** A home-screen web app (PWA) that opens instantly, with a frosted-glass design, plus a choice of light or
-  dark app icon.
+- 📱 **Installable app.** A home-screen web app (PWA) that opens instantly, with a frosted-glass design.
+- 🎨 **Themes.** Matcha, Oat, Lavender or Apricot, each in light and dark (or following your phone), with a
+  matching app icon for each.
 - 🔒 **Private by default.** Speech is transcribed locally with Whisper, and the AI runs locally through Ollama.
 - 🧩 **Works with your phone.** A Siri / Action button shortcut, a home-screen and lock-screen widget, and an
   Apple Health sync. Settings fills in the widget script and shortcut details for you.
@@ -207,8 +208,9 @@ sign in.
 > and keep `REGISTRATION=invite` (the default) unless you really want strangers to be able to sign up. Repeated
 > wrong passwords are slowed down, and the first account can only be made with the setup code from the log.
 
-To change the app icon, pick **Forest** or **Dark** in **Settings › App icon**, then remove Morsel from your home
-screen and add it again. Your data is stored on the server, so nothing is lost.
+Pick a theme and Auto / Light / Dark in **Settings › Theme**; it changes straight away and follows you to every
+device you sign in on. To change the app icon, pick one in **Settings › App icon**, then remove Morsel from your
+home screen and add it again. Your data is stored on the server, so nothing is lost.
 
 <details>
 <summary><b>Example: Cloudflare Tunnel</b></summary>
@@ -333,7 +335,7 @@ Interactive docs are served at `/api/docs`.
 | `POST /api/water` · `DELETE /api/water/{id}` | Log water (`ml`, or `amount` + `unit`: oz, ml, l, cup, glass, bottle) or remove it |
 | `POST /api/weight` · `GET /api/weights` | Weigh-ins |
 | `POST /api/health` | Health sync (weight and steps) |
-| `GET` / `PUT /api/settings` | Goals (calories, macros, water, weight), units and app icon |
+| `GET` / `PUT /api/settings` | Goals (calories, macros, water, weight), units, theme, appearance and app icon |
 | `GET /api/search?q=` | Search both food databases |
 | `GET /api/barcode/{code}?day=` | Look up a product barcode (EAN-13, UPC-A, EAN-8, UPC-E). Returns a draft to confirm, or `found: false` |
 | `POST /api/transcribe` | Speech to text |
