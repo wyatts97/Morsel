@@ -259,7 +259,8 @@ function renderToday() {
     <div class="chips">${chips.join('')}</div>
     ${water}
     ${meals}
-    <section id="chat" class="chat" aria-live="polite">${chatHtml()}</section>`;
+    <section id="chat" class="chat" aria-live="polite"></section>`;
+  renderChat(false, false);
   if (atBottom && chat.msgs.length) view.scrollTop = view.scrollHeight;
 }
 
@@ -355,10 +356,34 @@ function updateMsg(m, fields) {
 }
 const findMsg = (id) => chat.msgs.find((m) => m.id === id);
 
-function renderChat(scroll = false) {
+// Only bubbles that changed are touched, so the rest of the chat never flickers. A bubble fades in when it is
+// new or becomes something else (thinking -> an answer), not when its text changes or the whole page is redrawn.
+function renderChat(scroll = false, fadeIn = true) {
   const el = $('#chat');
   if (!el) return;
-  el.innerHTML = chatHtml();
+  const old = new Map([...el.children].map((b) => [b.dataset.msg, b]));
+  const ids = new Set(chat.msgs.map((m) => m.id));
+  for (const [id, b] of old) if (!ids.has(id)) b.remove();
+  let prev = null;
+  for (const m of chat.msgs) {
+    const html = bubbleHtml(m);
+    let b = old.get(m.id);
+    if (!b || b.shown.html !== html) {
+      const same = b?.shown.kind === m.kind;
+      if (same && m.kind === 'thinking') {
+        $('.status', b).innerHTML = thinkingText(m); // the dots keep bouncing
+      } else {
+        const t = document.createElement('template');
+        t.innerHTML = html;
+        const next = t.content.firstElementChild;
+        if (!same && fadeIn) next.classList.add('appear');
+        if (b) b.replaceWith(next); else if (prev) prev.after(next); else el.prepend(next);
+        b = next;
+      }
+      b.shown = { html, kind: m.kind };
+    }
+    prev = b;
+  }
   if (scroll) requestAnimationFrame(() => view.scrollTo({ top: view.scrollHeight, behavior: 'smooth' }));
 }
 
@@ -376,21 +401,21 @@ function listNames(names) {
   return n.length === 1 ? n[0] : n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1];
 }
 
-function chatHtml() {
-  return chat.msgs.map((m) => {
-    if (m.kind === 'thinking') {
-      const slow = Date.now() - m.since > 9000;
-      return `<div class="bubble bot thinking" data-msg="${m.id}"><span class="dots"><i></i><i></i><i></i></span>
-        <span><b>Morsel</b> ${slow ? 'is still working on it…' : STAGE[m.stage](m)}</span></div>`;
-    }
-    if (m.kind === 'draft') return draftCardHtml(m);
-    if (m.kind === 'receipt') {
-      const undo = m.undoUntil > Date.now();
-      return `<div class="bubble bot receipt" data-msg="${m.id}"><span class="tick">✓</span>
-        <span>${esc(m.text)}</span>${undo ? '<button class="link" data-act="undo">Undo</button>' : ''}</div>`;
-    }
-    return `<div class="bubble ${m.who === 'me' ? 'me' : 'bot'}${m.err ? ' err' : ''}" data-msg="${m.id}">${esc(m.text)}</div>`;
-  }).join('');
+const thinkingText = (m) =>
+  `<b>Morsel</b> ${Date.now() - m.since > 9000 ? 'is still working on it…' : esc(STAGE[m.stage](m))}`;
+
+function bubbleHtml(m) {
+  if (m.kind === 'thinking') {
+    return `<div class="bubble bot thinking" data-msg="${m.id}"><span class="dots"><i></i><i></i><i></i></span>
+      <span class="status">${thinkingText(m)}</span></div>`;
+  }
+  if (m.kind === 'draft') return draftCardHtml(m);
+  if (m.kind === 'receipt') {
+    const undo = m.undoUntil > Date.now();
+    return `<div class="bubble bot receipt" data-msg="${m.id}"><span class="tick">✓</span>
+      <span>${esc(m.text)}</span>${undo ? '<button class="link" data-act="undo">Undo</button>' : ''}</div>`;
+  }
+  return `<div class="bubble ${m.who === 'me' ? 'me' : 'bot'}${m.err ? ' err' : ''}" data-msg="${m.id}">${esc(m.text)}</div>`;
 }
 
 function draftCardHtml(m) {
