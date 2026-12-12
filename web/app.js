@@ -14,6 +14,8 @@ const MEAL_LABEL = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner', s
 const SOURCE_LABEL = { usda: 'USDA', off: 'Open Food Facts', estimate: 'AI estimate', manual: 'Your number' };
 // Calories you gave yourself are stored at 1 kcal per gram, so their amount field is in kcal.
 const unitOf = (it) => (it.source === 'manual' ? 'kcal' : 'g');
+// For foods logged by your own calories: "4 pieces × 70 kcal". Empty for a bare "240 kcal", which says nothing new.
+const statedQty = (it) => (/^[\d.]+ kcal$/.test(it.quantity || '') ? '' : it.quantity || '');
 
 const state = { tab: 'today', day: null, today: null, data: null, settings: null, draft: null, draftMsg: null,
   weights: null, busy: false, recents: [], user: null, auth: null, account: null, admin: null };
@@ -204,7 +206,7 @@ function renderToday() {
       <div class="meal-head"><span>${MEAL_LABEL[m]}</span><span class="num">${fmt(kcal)} kcal</span></div>
       ${items.map((e) => `<div class="swipe"><button class="swipe-del" data-swdel="${e.id}" tabindex="-1">Delete</button>
         <button class="entry" data-entry="${e.id}">
-          <span class="en"><div>${esc(e.name)}</div><small>${e.source === 'manual' ? 'quick add' : `${e.quantity ? esc(e.quantity) + ' · ' : ''}${fmt(e.grams)} g`}${e.source === 'estimate' ? ' · estimate' : ''}</small></span>
+          <span class="en"><div>${esc(e.name)}</div><small>${e.source === 'manual' ? esc(statedQty(e)) || 'quick add' : `${e.quantity ? esc(e.quantity) + ' · ' : ''}${fmt(e.grams)} g`}${e.source === 'estimate' ? ' · estimate' : ''}</small></span>
           <span class="ek">${fmt(e.nutrients.kcal)}</span></button></div>`).join('')}
     </section>`;
   }
@@ -400,7 +402,7 @@ function draftCardHtml(m) {
     const tag = it.remembered ? '<span class="tag ok">your usual</span>'
       : it.source === 'estimate' ? '<span class="tag warn">AI estimate</span>'
       : it.warn ? '<span class="tag warn">check this</span>' : '';
-    const amount = it.source === 'manual' ? 'your number' : `${it.quantity ? esc(it.quantity) + ' · ' : ''}${fmt(it.grams)} g`;
+    const amount = it.source === 'manual' ? (statedQty(it) ? esc(statedQty(it)) + ' · ' : '') + 'your calories' : `${it.quantity ? esc(it.quantity) + ' · ' : ''}${fmt(it.grams)} g`;
     return `<div class="dc-row"><span class="dc-name">${esc(it.name)} ${tag}<small>${amount}${it.source !== 'manual' && it.matched_name ? ' · ' + esc(it.matched_name) : ''}</small></span>
       <span class="num">${fmt(n.kcal)}</span></div>`;
   }).join('');
@@ -720,6 +722,9 @@ function draftTotals() {
   return tot;
 }
 
+// Plain-text macros, for telling matches apart when the calories are yours and only these differ.
+const macros = (n) => `${fmt(n.protein)}p ${fmt(n.carbs)}c ${fmt(n.fat)}f`;
+
 function renderDraft() {
   const dr = state.draft;
   const items = dr.items.map((it, i) => {
@@ -727,7 +732,7 @@ function renderDraft() {
     const cands = it.candidates || [];
     const picker = cands.length > 1
       ? `<select data-cand="${i}" aria-label="Database match">${cands.map((c, j) =>
-          `<option value="${j}" ${c.id === it.source_id && c.source === it.source ? 'selected' : ''}>${esc(c.name)}${c.brand ? ' · ' + esc(c.brand) : ''} (${fmt(c.per100.kcal)} kcal/100g)</option>`).join('')}</select>`
+          `<option value="${j}" ${c.id === it.source_id && c.source === it.source ? 'selected' : ''}>${esc(c.name)}${c.brand ? ' · ' + esc(c.brand) : ''} (${c.source === 'manual' ? macros(scale(c.per100, it.grams)) : `${fmt(c.per100.kcal)} kcal/100g`})</option>`).join('')}</select>`
       : `<div class="matched">${esc(it.matched_name || '')}</div>`;
     return `<div class="ditem">
       <div class="dtop"><input class="dname" data-name="${i}" value="${esc(it.name)}" aria-label="Name"><button class="icon" data-remove="${i}" aria-label="Remove">✕</button></div>
@@ -735,7 +740,7 @@ function renderDraft() {
         <span class="tag ${it.source === 'estimate' ? 'warn' : ''}">${SOURCE_LABEL[it.source] || esc(it.source)}</span>
         ${it.remembered ? '<span class="tag ok">your usual</span>' : ''}
         ${it.warn ? '<span class="tag warn">double-check this match</span>' : ''}
-        ${it.quantity ? `<span class="qty">“${esc(it.quantity)}”</span>` : ''}
+        ${(it.source === 'manual' ? statedQty(it) : it.quantity) ? `<span class="qty">“${esc(it.quantity)}”</span>` : ''}
       </div>
       ${picker}
       <div class="drow">
@@ -749,7 +754,7 @@ function renderDraft() {
   const tot = draftTotals();
   openSheet(`
     <h3>Log this?</h3>
-    <div class="sub">${dayLabel(dr.day)} · pick a different match or fix an amount. Morsel remembers your choice next time.</div>
+    <div class="sub">${dayLabel(dr.day)} · ${dr.items.some((it) => it.source !== 'manual') ? 'pick a different match or fix an amount. Morsel remembers your choice next time.' : 'these are your calories. The match only fills in protein, carbs and fat.'}</div>
     ${items || '<div class="empty">No items left.</div>'}
     <div class="dfoot">
       <div class="field"><select data-meal aria-label="Meal">${MEALS.map((m) => `<option value="${m}" ${m === dr.meal ? 'selected' : ''}>${MEAL_LABEL[m]}</option>`).join('')}</select></div>
@@ -772,6 +777,8 @@ sheetBody.addEventListener('input', (e) => {
       $(`[data-grams="${i}"]`, sheetBody).value = Math.round(it.grams);
     } else {
       it.grams = value;
+      // Your own calories, retyped: "4 pieces × 70 kcal" no longer adds up, so keep only "4 pieces".
+      if (it.source === 'manual' && it.quantity) it.quantity = it.quantity.replace(/(?: ×| at) [\d.]+ kcal.*$/, '');
       const serv = $(`[data-serv="${i}"]`, sheetBody);
       if (serv) serv.value = servingsOf(it);
     }
@@ -790,7 +797,7 @@ sheetBody.addEventListener('change', (e) => {
     const it = dr.items[+t.dataset.cand];
     const c = it.candidates[+t.value];
     Object.assign(it, { source: c.source, source_id: c.id, per100: c.per100, warn: false, remembered: false,
-      matched_name: c.name + (c.brand ? ' · ' + c.brand : '') });
+      matched_name: (c.source === 'manual' ? 'Macros from ' : '') + c.name + (c.brand ? ' · ' + c.brand : '') });
     renderDraft();
   } else if (t.dataset.meal != null) {
     dr.meal = t.value;

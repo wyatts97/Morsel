@@ -13,7 +13,7 @@ from datetime import datetime
 
 import httpx
 
-from . import config, net
+from . import config, net, stated
 
 log = logging.getLogger("morsel.llm")
 
@@ -72,14 +72,16 @@ Rules:
 - Plain water (tap, bottled, sparkling) is not a food: put it in "water", never in items. A message about
   only water is log_water; food plus water is log_food with both "items" and "water". With no amount, use
   1 glass. Drinks other than water (coffee, juice, soda, tea) are food items.
-- If the user says how many calories something had, put that number in "kcal". If they give only a calorie
-  amount and no food ("log 240 calories"), use one item named "Calories" with search "" and that kcal.
+- If the user says how many calories something had, put the total in "kcal": 3 cookies at 90 calories each is 270.
+  "grams" is always a weight, never calories. If they give only a calorie amount and no food ("log 240
+  calories"), use one item named "Calories" with search "" and that kcal.
 - If no unit is given for a weigh-in, use "{unit}".
 - "same as yesterday", "my usual breakfast" and similar are repeat_meal.
 - Anything asking for information ("how much protein left", "how am I doing") is a question.
 - A correction to what was just logged is edit: "make that 3 eggs", "actually it was 200 g", "move it to lunch",
   "remove the butter", "that was dinner". Work out new grams from the just-logged grams (2 eggs were 100 g,
-  so 3 eggs = 150 g). A message naming new food is log_food even if something was just logged.
+  so 3 eggs = 150 g). Foods just logged in kcal instead of g: give the new kcal as "grams".
+  A message naming new food is log_food even if something was just logged.
 """
 
 FEWSHOT = [
@@ -334,7 +336,8 @@ def recent_line(recent: list[dict] | None) -> str:
     """What was just logged, for corrections like "make that 3 eggs"."""
     if not recent:
         return ""
-    parts = [f"{e['name']}, {e.get('quantity') or '1'}, {e['grams']:g} g" for e in recent[:8]]
+    parts = [f"{e['name']}, {e.get('quantity') or '1'}, {e['grams']:g} {'kcal' if e.get('source') == 'manual' else 'g'}"
+             for e in recent[:8]]
     return "(just logged: " + "; ".join(parts) + ") "
 
 
@@ -342,6 +345,16 @@ async def parse(text: str, now: datetime, default_unit: str = "lb", recent: list
     quick = quick_parse(text)
     if quick:
         return normalize(quick, default_unit)
+    if known := stated.split(text):
+        # Foods with their calories given need no AI; only what else was said ("and a banana") goes to it.
+        reply, rest = known
+        p = normalize(reply, default_unit)
+        if not rest:
+            return p
+        more = await parse(rest, now, default_unit)
+        if more["intent"] in ("log_food", "log_water", "other"):
+            return {**p, "items": p["items"] + more["items"], "water_ml": more["water_ml"],
+                    "meal": p["meal"] or more["meal"]}
     if config.LLM_BASE_URL == "mock":
         return normalize(mock_parse(text, default_unit, recent), default_unit)
     messages = [{"role": "system", "content": SYSTEM.format(unit=default_unit)}]

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
 import time
 from datetime import date, timedelta
 from typing import Awaitable, Callable, Literal, Optional
@@ -363,7 +364,7 @@ async def handle_message(uid: int, body: MessageIn, emit: Emit = _no_progress) -
         return {**result, "draft": {"day": day, "meal": target_meal, "items": items}, "reply": draft_reply(items)}
 
     if p["intent"] == "edit":
-        return {**result, **apply_edit(uid, p["edit"], recent)}
+        return {**result, **apply_edit(uid, p["edit"], recent, body.text)}
 
     if p["intent"] == "question":
         await emit("answering")
@@ -391,7 +392,20 @@ def _pick(recent: list[dict], name: str | None) -> list[dict]:
     return recent if len(recent) == 1 else []
 
 
-def apply_edit(uid: int, edit: dict, recent: list[dict]) -> dict:
+# How a food logged as "4 pieces at 70 calories each" is labelled (see stated.py).
+COUNT_TIMES_KCAL = re.compile(r"^([\d.]+)(.*) × ([\d.]+) kcal$")
+
+
+def recount(entry: dict, quantity: str | None) -> tuple[float, str] | None:
+    """(new calories, new label) when the count changes on a food logged as "4 pieces × 70 kcal"."""
+    was = COUNT_TIMES_KCAL.match(entry.get("quantity") or "") if entry["source"] == "manual" else None
+    now = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?!k?cal|g\b|gram|oz|ounce|ml)[a-z ]*$", quantity or "", re.I)
+    if not was or not now or not 0 < (kcal := float(now.group(1)) * float(was.group(3))) <= 5000:
+        return None
+    return kcal, f"{float(now.group(1)):g}{was.group(2)} × {was.group(3)} kcal"
+
+
+def apply_edit(uid: int, edit: dict, recent: list[dict], text: str = "") -> dict:
     if not recent:
         return {"reply": "There's nothing logged in the last few hours to change. Tap an entry to edit it."}
     targets = _pick(recent, edit["item"])
@@ -410,12 +424,20 @@ def apply_edit(uid: int, edit: dict, recent: list[dict]) -> dict:
     if edit["grams"]:
         # Keep the label in step with the new amount ("3"), or drop it when only grams were given.
         fields["quantity"] = edit.get("quantity") or ""
+        if targets[0]["source"] == "manual":
+            # Logged by its calories, so there is no weight to change.
+            if re.search(r"\d\s*(?:g|grams?|oz|ounces?|lbs?|pounds?|kg|ml)\b", text, re.I):
+                return {"reply": f"{targets[0]['name']} was logged by its calories, so a weight doesn't change it. "
+                                 "Tap the entry to set new calories."}
+            if new := recount(targets[0], edit.get("quantity")):
+                fields["grams"], fields["quantity"] = new
     updated = [db.update_entry(uid, e["id"], fields) for e in targets]
     parts = []
     for e in updated:
         bits = []
         if "grams" in fields:
-            bits.append(f"{e['grams']:g} g, {e['nutrients']['kcal']:,.0f} kcal")
+            grams = "" if e["source"] == "manual" else f"{e['grams']:g} g, "
+            bits.append(f"{grams}{e['nutrients']['kcal']:,.0f} kcal")
         if "meal" in fields:
             bits.append(f"moved to {e['meal']}")
         parts.append(f"{e['name']} ({'; '.join(bits)})")
@@ -485,6 +507,10 @@ def patch_entry(entry_id: int, body: EntryPatch, user: User = CurrentUser):
     fields = body.model_dump(exclude_none=True)
     if "day" in fields:
         fields["day"] = fields["day"].isoformat()
+    old = db.get_entry(user["id"], entry_id) if "grams" in fields else None
+    if old and old["source"] == "manual" and abs(old["grams"] - fields["grams"]) >= 1:
+        # "4 pieces × 70 kcal" no longer adds up to the calories just typed in: keep only "4 pieces".
+        fields["quantity"] = re.sub(r"(?: ×| at) [\d.]+ kcal.*$", "", old["quantity"] or "")
     e = db.update_entry(user["id"], entry_id, fields)
     if not e:
         raise HTTPException(404, "Entry not found")

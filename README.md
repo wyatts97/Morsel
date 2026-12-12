@@ -77,7 +77,8 @@ account, no subscription and no data leaving your server except anonymous food-d
 | "2 eggs and a slice of sourdough with butter for breakfast" | Logs 3 items to breakfast |
 | "yesterday I had a chipotle burrito bowl" | Logs it to yesterday |
 | "log 240 calories for lunch" | Logs exactly 240 kcal, with no lookup |
-| "protein bar, 210 calories" | Looks up the food but uses your calorie number |
+| "4 pieces of wheat bread 70 calories each, 2 slices of cheese 60 calories each" | Does the math (280 + 120 kcal) and uses exactly that, with no AI |
+| "protein bar, 210 calories" | Uses your calorie number; the databases only fill in protein, carbs and fat |
 | "drank a 24 oz bottle of water" / "2 glasses of water" | Logs water toward your daily goal |
 | "turkey sandwich and a glass of water" | Logs the sandwich and the water |
 | "weighed 182.4 this morning" | Logs your weight |
@@ -102,7 +103,8 @@ account, no subscription and no data leaving your server except anonymous food-d
 ```
 
 The model only decides *what* you ate and *how much*. Calories and macros always come from the databases
-unless nothing matches, and then the entry is marked as an **AI estimate**.
+unless nothing matches, and then the entry is marked as an **AI estimate**. When you give the calories yourself,
+your number is final: simple rules read it (no AI), and a database match only adds protein, carbs and fat.
 
 **Stack:** Python · FastAPI · SQLite · Ollama (any OpenAI-compatible endpoint) · faster-whisper · a vanilla-JS
 PWA with no build step.
@@ -361,7 +363,8 @@ docker run --rm -v morsel_morsel-data:/data -v "$PWD":/backup alpine \
 <summary><b>How fast is it on a CPU-only machine?</b></summary>
 
 With `qwen2.5:3b` on a modern mini PC, a typical message takes a few seconds. Simple ones like "log 240
-calories" skip the AI entirely, and foods you've corrected before are remembered, so repeat meals are quicker.
+calories" and foods you give the calories for ("2 slices of cheese 60 calories each") skip the AI entirely, and
+foods you've corrected before are remembered, so repeat meals are quicker.
 Keep the model loaded (`OLLAMA_KEEP_ALIVE=-1`, already set by Docker Compose) to avoid slow first replies.
 </details>
 

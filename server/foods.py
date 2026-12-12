@@ -3,6 +3,8 @@
 All values are normalized to per-100 g: kcal, protein/carbs/fat/fiber/sugar in grams, sodium in mg.
 The AI only estimates *how much* was eaten; the numbers come from these databases. If nothing matches,
 the AI's own rough estimate is used and the item is flagged as an estimate.
+
+Calories you give yourself are never recalculated: a database match then only fills in protein, carbs and fat.
 """
 import asyncio
 import logging
@@ -201,22 +203,43 @@ async def _safe(coro, label: str) -> list[dict]:
 CALORIE_ONLY = {"calory", "calorie", "kcal", "cal", "quick", "add", "extra", "unknown", "misc"}
 
 
-def manual_item(item: dict, kcal: float) -> dict:
-    """Log the user's own calorie number. Stored as 1 kcal per gram, so the amount field *is* the calories."""
-    per100 = {k: 0.0 for k in NUTRIENTS}
-    per100["kcal"] = 100.0
+# Below this many kcal per 100 g (black coffee, broth) a match says nothing about where the calories came from.
+MIN_MACRO_KCAL = 10
+# How long a food with known calories waits for its protein, carbs and fat before doing without them.
+MACRO_WAIT = 2.0
+
+
+def _per_100_kcal(match: dict) -> dict | None:
+    """A database match as a source of macros only: its nutrients per 100 kcal, for use in manual_item()."""
+    kcal = match["per100"].get("kcal") or 0
+    if kcal < MIN_MACRO_KCAL:
+        return None
+    per = {k: round(float(match["per100"].get(k) or 0) * 100 / kcal, 3) for k in NUTRIENTS}
+    return {"source": "manual", "id": match["id"], "name": match["name"], "brand": match.get("brand"),
+            "per100": {**per, "kcal": 100.0}}
+
+
+def manual_item(item: dict, kcal: float, matches: list[dict] | None = None) -> dict:
+    """Log the user's own calorie number. Stored as 1 kcal per gram, so the amount field *is* the calories.
+
+    `matches` (best first) can fill in protein, carbs and fat. Switching between them never changes the calories.
+    """
+    candidates = [c for m in matches or [] if (c := _per_100_kcal(m))]
+    best = candidates[0] if candidates else None
+    per100 = best["per100"] if best else {**{k: 0.0 for k in NUTRIENTS}, "kcal": 100.0}
+    brand = f" · {best['brand']}" if best and best.get("brand") else ""
     return {
         "name": item.get("name") or "Calories",
         "quantity": item.get("quantity") or f"{kcal:g} kcal",
         "grams": round(kcal, 1),
         "source": "manual",
-        "source_id": None,
-        "matched_name": "Calories you entered",
+        "source_id": best["id"] if best else None,
+        "matched_name": f"Macros from {best['name']}{brand}" if best else "Calories you entered",
         "per100": per100,
         "nutrients": db.scale(per100, kcal),
         "estimated": False,
         "warn": False,
-        "candidates": [],
+        "candidates": candidates,
     }
 
 
@@ -265,25 +288,9 @@ def _cached_candidates(query: str, scoring_query: str, branded: bool) -> list[di
     return out
 
 
-async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
-    """Turn one parsed item into a draft row with per-100 g nutrition and alternative matches."""
-    query = (item.get("search") or "").strip()
-    brand = (item.get("brand") or "").strip()
-    user_kcal = _num(item.get("kcal"))
-
-    # A bare calorie amount: log exactly that number, no lookup.
-    if user_kcal and set(_tokens(f"{query} {item.get('name') or ''}")) <= CALORIE_ONLY:
-        return manual_item(item, user_kcal)
-
-    query = query or (item.get("name") or "").strip()
-    scoring_query = f"{brand} {query}".strip()
-    lookup = {"name": item.get("name"), "search": query, "brand": brand or None}
+async def _find(client: httpx.AsyncClient, item: dict, query: str, scoring_query: str) -> list[dict]:
+    """The best database matches for a food, best first."""
     cands: list[dict] = []
-
-    pref = next((p for k in pref_keys(lookup) if (p := db.pref_get(uid, k))), None)
-    if pref:
-        return _from_pref(item, lookup, pref, query, scoring_query, user_kcal)
-
     if item.get("branded"):
         # Ask both branded sources at once instead of waiting on one before trying the other. The generic
         # search runs alongside too, so a brand neither knows (a local restaurant, say) costs no second wait.
@@ -297,8 +304,40 @@ async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
         cands = await _safe(usda_search(client, query, GENERIC_TYPES), "USDA")
     if not cands:
         cands = await _safe(off_search(client, query), "Open Food Facts")
+    return sorted(cands, key=lambda c: -_score(scoring_query, c))[:6]
 
-    ranked = sorted(cands, key=lambda c: -_score(scoring_query, c))[:6]
+
+async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
+    """Turn one parsed item into a draft row with per-100 g nutrition and alternative matches."""
+    query = (item.get("search") or "").strip()
+    brand = (item.get("brand") or "").strip()
+    user_kcal = _num(item.get("kcal"))
+
+    # A bare calorie amount: log exactly that number, no lookup.
+    if user_kcal and set(_tokens(f"{query} {item.get('name') or ''}")) <= CALORIE_ONLY:
+        return manual_item(item, user_kcal)
+
+    query = query or (item.get("name") or "").strip()
+    scoring_query = f"{brand} {query}".strip()
+    lookup = {"name": item.get("name"), "search": query, "brand": brand or None}
+    pref = next((p for k in pref_keys(lookup) if (p := db.pref_get(uid, k))), None)
+
+    # The user said how many calories it was: that number is final. A match only supplies protein, carbs and fat,
+    # and isn't worth a long wait.
+    if user_kcal:
+        if pref:
+            return manual_item(item, user_kcal, _pref_matches(item, pref, query, scoring_query))
+        try:
+            ranked = await asyncio.wait_for(_find(client, item, query, scoring_query), MACRO_WAIT)
+        except asyncio.TimeoutError:
+            log.info("No macros for %r within %g s; logging its calories only", query, MACRO_WAIT)
+            ranked = []
+        return manual_item(item, user_kcal, ranked)
+
+    if pref:
+        return _from_pref(item, lookup, pref, query, scoring_query)
+
+    ranked = await _find(client, item, query, scoring_query)
     estimate = item.get("estimate") or {}
     grams = float(item.get("grams") or 100)
 
@@ -315,14 +354,6 @@ async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
         source, source_id, matched = "estimate", None, "AI estimate (no database match)"
         warn = not per100.get("kcal")
         estimated = True
-
-    # The user said how many calories it was: keep the matched food for its protein/carbs/fat,
-    # and set the amount so the calories come out at their number.
-    if user_kcal:
-        if not per100.get("kcal"):
-            return manual_item(item, user_kcal)
-        grams = max(1.0, min(user_kcal * 100 / per100["kcal"], 5000.0))
-        warn = False
 
     return {
         "name": item.get("name") or query,
@@ -341,17 +372,21 @@ async def resolve_item(client: httpx.AsyncClient, uid: int, item: dict) -> dict:
     }
 
 
-def _from_pref(item: dict, lookup: dict, pref: dict, query: str, scoring_query: str, user_kcal) -> dict:
+def _pref_matches(item: dict, pref: dict, query: str, scoring_query: str) -> list[dict]:
+    """The remembered match, then other options from earlier lookups."""
     match = pref["match"]
     others = [c for c in _cached_candidates(query, scoring_query, bool(item.get("branded")))
               if (c["source"], c["id"]) != (match["source"], match["id"])]
-    ranked = [match] + sorted(others, key=lambda c: -_score(scoring_query, c))[:5]
+    return [match] + sorted(others, key=lambda c: -_score(scoring_query, c))[:5]
+
+
+def _from_pref(item: dict, lookup: dict, pref: dict, query: str, scoring_query: str) -> dict:
+    ranked = _pref_matches(item, pref, query, scoring_query)
+    match = ranked[0]
     per100 = match["per100"]
     grams = float(item.get("grams") or 100)
     if pref.get("grams") and _same_quantity(pref.get("quantity"), item.get("quantity")):
         grams = float(pref["grams"])
-    if user_kcal and per100.get("kcal"):
-        grams = max(1.0, min(user_kcal * 100 / per100["kcal"], 5000.0))
     return {
         "name": item.get("name") or query,
         "quantity": item.get("quantity"),
